@@ -34,6 +34,8 @@ Main deployment playbook that:
 ### 11_install_podman.yaml
 - Installs podman and enables rootless podman for the system user
 - Installs QEMU for multi-architecture builds (amd64/arm64)
+- Enables lingering for the system user on every node, so rootless
+  containers started over SSH keep running after the session closes
 
 ### 12_configure_thinkube.yaml
 Post-deployment configuration that:
