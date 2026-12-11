@@ -18,3 +18,6 @@
   build or training prints something that shows it is wrong, stop it,
   fix the cause, and run it again; never let it finish because part of
   its result may still be usable. The person is waiting for it.
+- A model unloaded to free a GPU is never loaded back. Loading a model
+  takes the GPU for minutes; a model is loaded only when the person or
+  the work in hand needs it.
