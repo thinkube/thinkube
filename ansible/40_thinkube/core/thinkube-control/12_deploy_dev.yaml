@@ -127,6 +127,15 @@
     - name: Ensure the Secrets store encryption key
       ansible.builtin.include_tasks: tasks/ensure_encryption_key.yaml
 
+    # The extensions of thinkube-control (its folder extensions/) are not part
+    # of this deploy. The commit the last deploy rendered, read here, and the
+    # one this deploy renders give the extensions changed in between, which the
+    # end of the play names with the way to deploy them.
+    - name: Read the commit of the last deploy
+      ansible.builtin.slurp:
+        src: "{{ local_repo_path }}/.copier-answers.yml"
+      register: answers_before
+
     - name: Create update script from template
       ansible.builtin.template:
         src: update_from_template.sh.j2
@@ -146,6 +155,47 @@
       ansible.builtin.debug:
         var: copier_result.stdout_lines
       when: copier_result is defined
+
+    - name: Read the commit of this deploy
+      ansible.builtin.slurp:
+        src: "{{ local_repo_path }}/.copier-answers.yml"
+      register: answers_after
+
+    # Copier writes _commit as git describe does (v0.1.1-290-g099fd53) or as a tag
+    - name: Set the two commits
+      ansible.builtin.set_fact:
+        commit_before: "{{ (answers_before.content | b64decode | from_yaml)._commit | regex_replace('^.*-g([0-9a-f]{7,})$', '\\1') }}"
+        commit_after: "{{ (answers_after.content | b64decode | from_yaml)._commit | regex_replace('^.*-g([0-9a-f]{7,})$', '\\1') }}"
+        github_repository: "{{ template_url | regex_replace('^git@github\\.com:(.+?)(\\.git)?$', '\\1') }}"
+
+    # GitHub lists at most 300 changed files in a comparison; a longer list is
+    # said to be cut, and the extensions named are those of its first 300
+    - name: Compare the two commits on GitHub
+      ansible.builtin.uri:
+        url: "https://api.github.com/repos/{{ github_repository }}/compare/{{ commit_before }}...{{ commit_after }}"
+        headers:
+          Authorization: "Bearer {{ github_token }}"
+          Accept: application/vnd.github+json
+        return_content: true
+      register: compared
+      when: commit_before != commit_after
+
+    - name: Name the extensions changed since the last deploy
+      ansible.builtin.set_fact:
+        changed_files: "{{ (compared.json.files | map(attribute='filename') | list) if commit_before != commit_after else [] }}"
+        changed_extensions: >-
+          {{ (compared.json.files | map(attribute='filename') | select('match', '^extensions/[^/]+/')
+              | map('regex_replace', '^extensions/([^/]+)/.*$', '\1') | unique | sort | list)
+             if commit_before != commit_after else [] }}
+
+    - name: Show the extensions this deploy does not deploy
+      ansible.builtin.debug:
+        msg: |
+          ⚠️ This deploy does not deploy the extensions changed since the last one ({{ commit_before }} to {{ commit_after }}): {{ changed_extensions | join(', ') }}.
+          Deploy them with the Thinkube Control tool deploy_extensions (names: {{ changed_extensions | to_json }}),
+          or ./scripts/tk_ansible ansible/40_thinkube/core/thinkube-control/15_deploy_extensions.yaml -e extensions={{ changed_extensions | join(',') }}
+          {% if changed_files | length >= 300 %}GitHub cut the list of changed files at 300: an extension changed only in the files after them is not named here.{% endif %}
+      when: changed_extensions | length > 0 or changed_files | length >= 300
 
     - name: Get Gitea token and push
       kubernetes.core.k8s_info:
