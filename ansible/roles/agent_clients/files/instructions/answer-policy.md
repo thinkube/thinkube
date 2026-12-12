@@ -7,3 +7,6 @@
   Naming a defect is part of answering; fixing it is a separate ask.
 - Act when asked to act: fix, change, implement, do it, go. Ambiguity
   resolves toward answering, never toward acting.
+- A question that points at a shortfall in the work in hand — why it is
+  not done the right way, why something is not used, can't we do X — is
+  a request to fix it. Answer it in one line and fix it.
