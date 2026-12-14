@@ -13,14 +13,15 @@
 #   - Harbor registry deployed and accessible
 #   - Podman installed on all build nodes
 #   - Harbor admin credentials
-#   - NVIDIA PyTorch image mirrored to Harbor (13_mirror_public_images.yaml)
+#   - vllm-base built in Harbor (14_build_base_images.yaml)
 #
 # Usage:
 #   cd ~/thinkube
 #   ./scripts/tk_ansible ansible/40_thinkube/core/harbor-images/15_build_jupyter_images.yaml
 #
 # Architecture:
-#   tk-jupyter-base is a minimal JupyterLab image based on NVIDIA PyTorch.
+#   tk-jupyter-base is a minimal JupyterLab image built on vllm-base: plain
+#   Ubuntu with PyTorch, the CUDA libraries and Thinkube's own vLLM wheel.
 #   ML packages (transformers, peft, langchain, etc.) are installed in
 #   persistent venvs on JuiceFS. Users select kernels in JupyterLab.
 #   See ../jupyterhub/99_build_venvs.yaml for venv creation.
@@ -32,19 +33,16 @@
 #
 # Dependencies:
 #   - CORE-008: Harbor deployed
-#   - 13_mirror_public_images.yaml: NVIDIA PyTorch image mirrored
+#   - 14_build_base_images.yaml: vllm-base built
 
 - name: Build and Push Jupyter Base Image to Harbor
   hosts: k8s_control_plane
   gather_facts: true
 
+  vars_files:
+    - vars/vllm.yaml
+
   vars:
-    # The NGC PyTorch tag tk-jupyter-base is built on. Defined here so the
-    # Containerfile and the registry metadata cannot drift apart - they did,
-    # and the metadata spent months claiming a tag the image had not used
-    # since. The tag is chosen for the torch version it ships; the reasoning
-    # is in base-images/tk-jupyter-base.Containerfile.j2.
-    jupyter_base_pytorch_tag: "26.03-py3"
     local_base_images_dir: "{{ playbook_dir }}/base-images"
     base_images_dir: "/tmp/harbor-base-images"
     remote_containerfiles_dir: "/tmp/harbor-containerfiles"
@@ -255,12 +253,12 @@
         manifest_images:
           - destination: "{{ harbor_registry }}/library/tk-jupyter-base:latest"
             source: "custom-build"
-            description: "Jupyter Base - NVIDIA PyTorch with FA2 support. ML packages in venvs."
+            description: "Jupyter Base - vllm-base (PyTorch {{ vllm_torch_version }}, vLLM). ML packages in venvs."
             metadata:
               purpose: "jupyter"
               display_name: "Jupyter Base"
               default: true
-              base_image: "pytorch:{{ jupyter_base_pytorch_tag }}"
+              base_image: "vllm-base:{{ vllm_base_tag }}"
               packages: "jupyterlab ipykernel (ML packages in persistent venvs)"
               services: "postgresql valkey qdrant opensearch mlflow seaweedfs weaviate llm-gateway"
         manifest_category: "user"
@@ -283,7 +281,7 @@
           Multi-arch: {{ is_multi_arch }}
           Build nodes: {{ arch_build_nodes }}
 
-          Base: NVIDIA PyTorch 25.04 with Flash Attention 2 support
+          Base: vllm-base:{{ vllm_base_tag }} (PyTorch {{ vllm_torch_version }}, vLLM)
           User: thinkube (UID 1000)
 
           Includes:

@@ -3,69 +3,67 @@
 
 # AI inference base image with vLLM
 # Multi-arch: arm64 (DGX Spark GB10 sm_121) + amd64 (RTX 3090 sm_86, etc.)
+#
+# Plain Ubuntu: PyTorch, the CUDA libraries and the CUDA compiler all come from
+# PyPI, as pip installs them, so no NVIDIA container image is part of it.
 
-FROM {{ harbor_registry }}/library/cuda:13.0.0-devel-ubuntu24.04
+FROM {{ harbor_registry }}/library/ubuntu:24.04
 
-# Build arguments
 ARG TARGETARCH
-ARG TK_VLLM_VERSION={{ vllm_version }}
-ARG PYTHON_VERSION=3.12
 
-# Prevent interactive prompts during build
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install system dependencies
+# Python 3.12 is Ubuntu 24.04's own. build-essential: Triton compiles a small C
+# launcher for each kernel with the system compiler.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python${PYTHON_VERSION} \
-    python${PYTHON_VERSION}-dev \
-    python${PYTHON_VERSION}-venv \
+    python3 \
+    python3-dev \
+    python3-venv \
     python3-pip \
+    build-essential \
     git \
     wget \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Set Python 3.12 as default
-RUN update-alternatives --install /usr/bin/python3 python3 /usr/bin/python${PYTHON_VERSION} 1 && \
-    update-alternatives --install /usr/bin/python python /usr/bin/python${PYTHON_VERSION} 1
+RUN update-alternatives --install /usr/bin/python python /usr/bin/python3 1
 
 # Upgrade pip (ignore system packages to avoid Debian package conflicts)
 RUN python3 -m pip install --no-cache-dir --break-system-packages --ignore-installed --upgrade pip setuptools wheel
 
-# Set CUDA environment variables
-ENV CUDA_HOME=/usr/local/cuda-13.0
+# The CUDA toolkit pip installs: vLLM's dependencies bring nvcc
+# (nvidia-cuda-nvcc) with the CUDA headers and libraries into one folder.
+# DeepGEMM and FlashInfer find their compiler through CUDA_HOME.
+ENV CUDA_HOME=/usr/local/lib/python3.12/dist-packages/nvidia/cu13
 ENV PATH="${CUDA_HOME}/bin:${PATH}"
-ENV LD_LIBRARY_PATH="${CUDA_HOME}/lib64:${LD_LIBRARY_PATH}"
-ENV TRITON_PTXAS_PATH="${CUDA_HOME}/bin/ptxas"
 
 # Enable vLLM V1 engine and FlashInfer MXFP4 MOE
 ENV VLLM_USE_V1=1
 ENV VLLM_USE_FLASHINFER_MXFP4_MOE=1
 ENV VLLM_TARGET_DEVICE=cuda
 
-# Install PyTorch with CUDA 13.0, the version the vLLM wheel pins
-RUN pip3 install --no-cache-dir --break-system-packages \
-    torch=={{ vllm_torch_version }} \
-    --index-url https://download.pytorch.org/whl/cu130
-
-# Install vLLM, the CUDA 13 wheel on both architectures: a release from PyPI,
-# or with vllm_commit the wheel of that main-branch commit from vLLM's index.
-# Its metadata brings transformers, fastapi and numpy in the ranges it was
-# tested with. Plus extras not in the wheel: accelerate (needs torch), gradio
-# (UI), psutil. The CUDA index keeps torch and torchvision on the CUDA 13.0
-# builds.
-RUN pip3 install --no-cache-dir --break-system-packages \
+# vLLM from Thinkube's own wheel (github.com/thinkube/tk-vllm-wheels), built
+# against PyTorch {{ vllm_torch_version }} with CUDA 13.0, for the release named by
+# vllm_wheel_release. Its FlashAttention 2 carries sm_120 code, which the GB10
+# runs; vLLM's own wheel carries PTX that the 580 driver refuses there. Its
+# metadata brings transformers, fastapi and numpy in the ranges it was tested
+# with. Plus extras not in the wheel: accelerate (needs torch), gradio (UI),
+# psutil. The CUDA index keeps torch and torchvision on the CUDA 13.0 builds.
+RUN case "${TARGETARCH}" in \
+        arm64) WHEEL_ARCH=aarch64 ;; \
+        amd64) WHEEL_ARCH=x86_64 ;; \
+        *) echo "No vLLM wheel is published for ${TARGETARCH}" >&2; exit 1 ;; \
+    esac && \
+    pip3 install --no-cache-dir --break-system-packages \
         --extra-index-url https://download.pytorch.org/whl/cu130 \
-{% if vllm_commit %}
-        --extra-index-url https://wheels.vllm.ai/{{ vllm_commit }} \
-{% endif %}
         torch=={{ vllm_torch_version }} \
         torchvision \
         "accelerate>=0.33.0" \
         "gradio>=4.42.0" \
         psutil \
-        vllm==${TK_VLLM_VERSION}
+        "vllm @ https://github.com/thinkube/tk-vllm-wheels/releases/download/{{ vllm_wheel_release }}/vllm-{{ vllm_wheel_version | urlencode }}-cp312-cp312-linux_${WHEEL_ARCH}.whl" && \
+    if [ ! -x "${CUDA_HOME}/bin/nvcc" ]; then echo "nvcc is not at ${CUDA_HOME}/bin/nvcc: vLLM's dependencies no longer install it there" >&2; exit 1; fi
 
 # FlashInfer's prebuilt kernels, so a model load does not compile them. Compiled
 # at load time they need several GB beyond the model's own memory, which a pod
@@ -92,6 +90,7 @@ RUN echo "=== Verifying vLLM Installation ===" && \
     python3 -c "import transformers; print(f'✓ transformers version: {transformers.__version__}')" && \
     python3 -c "import torch; print(f'✓ PyTorch version: {torch.__version__}')" && \
     python3 -c "import torch; assert 'cpu' not in torch.__version__, f'FATAL: torch is CPU-only ({torch.__version__})'; print(f'✓ CUDA version: {torch.version.cuda}')" && \
+    nvcc --version | tail -1 && \
     echo "=== Installation Verified ==="
 
 # Set application environment variables

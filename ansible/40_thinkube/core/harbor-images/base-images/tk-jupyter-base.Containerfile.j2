@@ -1,26 +1,27 @@
 # Copyright Alejandro Martínez Corriá and the Thinkube contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Jupyter Base - Minimal JupyterLab environment with NVIDIA PyTorch
-# Base: NVIDIA PyTorch 25.11 (November 2025) - post DGX Spark release
+# Jupyter Base - Minimal JupyterLab environment on vllm-base
+# Base: vllm-base, plain Ubuntu 24.04 with PyTorch {{ vllm_torch_version }}, the CUDA
+# libraries and nvcc from PyPI, and Thinkube's own vLLM wheel
 # Includes: JupyterLab, JupyterHub, Claude Code CLI
-# ML packages are installed in persistent venvs on JuiceFS, not in this image
+# ML packages are installed in persistent venvs on JuiceFS, not in this image.
+# The venvs inherit PyTorch and vLLM from this image (--system-site-packages).
+FROM {{ harbor_registry }}/library/vllm-base:{{ vllm_base_tag }}
 
-# NGC PyTorch. The tag is chosen for its torch version, which is load-bearing:
-# everything in the fine-tuning venv is compiled against it, and Unsloth
-# declares torch<2.12.0 in every release to date.
-#
-#   26.01 and older -> torch 2.10   torchao >=0.16 unusable (needs 2.11)
-#   26.02 / 26.03   -> torch 2.11   satisfies both bounds
-#   26.04 / 26.05   -> torch 2.12   past Unsloth's declared ceiling
-#   26.06 / 26.07   -> torch 2.13   further past it
-#
-# Before moving this tag, check the torch it ships against Unsloth's current
-# range, and re-run the venv build - its verification step fails the build if
-# the compiled extensions no longer load against the new torch.
-#   crane config --platform linux/arm64 nvcr.io/nvidia/pytorch:<tag> \
-#     | grep pytorch.version
-FROM {{ harbor_registry }}/library/pytorch:{{ jupyter_base_pytorch_tag }}
+# vllm-base is set up to serve a model from /app. A notebook server is not:
+# its Python path is the venv's own, and the Hugging Face cache is in the
+# user's home, where it is without these variables.
+ENV PYTHONPATH=""
+ENV HF_HOME=/home/thinkube/.cache/huggingface
+ENV TRANSFORMERS_CACHE=/home/thinkube/.cache/huggingface/hub
+HEALTHCHECK NONE
+
+# cuDNN from its PyPI package, where Transformer Engine (in the fine-tuning
+# venv, for NVFP4 and FP8 training) looks for it: CUDNN_PATH for libcudnn.so.9,
+# the library path for the libraries it loads in turn.
+ENV CUDNN_PATH=/usr/local/lib/python3.12/dist-packages/nvidia/cudnn
+ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib
 
 # Avoid prompts during package installation
 ENV DEBIAN_FRONTEND=noninteractive
@@ -30,7 +31,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 # ============================================================
 
 # Install additional system dependencies
-# Note: NVIDIA base already has Python, git, curl, etc.
+# Note: vllm-base already has Python, build-essential, git, curl, etc.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         vim \
@@ -62,8 +63,8 @@ RUN npm install -g @anthropic-ai/claude-code && \
 # USER SETUP: thinkube (UID 1000)
 # ============================================================
 
-# NVIDIA image runs as root by default
-# Create thinkube user with UID 1000 for consistency across services
+# Create thinkube user with UID 1000 for consistency across services. Ubuntu's
+# own user with that UID (ubuntu) is renamed.
 RUN if id 1000 2>/dev/null; then \
         EXISTING_USER=$(id -nu 1000); \
         if [ "$EXISTING_USER" != "thinkube" ]; then \
@@ -89,7 +90,7 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 ENV PATH="/root/.local/bin:${PATH}"
 
 # Install JupyterLab and JupyterHub to system Python
-# Note: --break-system-packages needed for PEP 668 externally managed Python in NVIDIA 25.11+
+# Note: --break-system-packages needed for PEP 668 externally managed Python in Ubuntu 24.04
 RUN uv pip install --system --break-system-packages \
     jupyterlab==4.5.0 \
     jupyterhub==5.3.0 \
@@ -141,7 +142,6 @@ COPY check_jupyter_flavor.py /opt/thinkube/
 COPY thinkube_models.py /opt/thinkube/
 
 # Install helpers to system Python
-# Note: NVIDIA image uses different Python path
 RUN PYTHON_SITE=$(python -c "import site; print(site.getsitepackages()[0])") && \
     cp /opt/thinkube/check_jupyter_flavor.py $PYTHON_SITE/ && \
     cp /opt/thinkube/thinkube_models.py $PYTHON_SITE/
