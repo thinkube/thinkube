@@ -8,33 +8,25 @@
 # that inherit PyTorch from the base image via --system-site-packages.
 #
 # TWO venvs are built:
-# - fine-tuning: Base ML packages + fine-tuning specific (bitsandbytes, peft, trl)
-# - agent-dev: Base ML packages + agent frameworks (langchain, crewai, etc.)
-#
-# Users who only need basic ML (PyTorch, transformers) use the system Python
-# from tk-jupyter-base directly - no venv needed.
+# - fine-tuning: Base ML packages + fine-tuning specific (bitsandbytes, peft,
+#   trl) + Meep², the training library Forge runs
+# - agent-dev: Base ML packages + agent frameworks (langchain, langgraph, etc.)
 #
 # ---------------------------------------------------------------------------
-# PyTorch comes from the base image. Never from PyPI.
+# PyTorch and vLLM come from the base image. Never from a venv.
 #
-# tk-jupyter-base is built on the NGC PyTorch container, whose torch, CUDA
-# libraries, triton and flash-attn are compiled for the GPUs this platform
-# runs on - including GB10 / Grace Blackwell (sm_121), for which stock PyPI
-# wheels carry no kernels. The venvs use --system-site-packages so they
-# inherit that build.
+# tk-jupyter-base is built on vllm-base: PyTorch with CUDA 13.0, the CUDA
+# libraries and nvcc from PyPI, and Thinkube's own vLLM wheel, whose kernels
+# run on the GPUs this platform runs on, GB10 / Grace Blackwell (sm_121)
+# included. The venvs use --system-site-packages so they inherit that build.
 #
-# A PyPI torch installed into a venv SHADOWS the base image build for every
-# process using that venv. It is a generic wheel: it drops the vendor tuning,
-# and it breaks any extension compiled against the base image's torch ABI.
+# A torch installed into a venv SHADOWS the base image build for every
+# process using that venv, and breaks any extension compiled against the base
+# image's torch ABI, vLLM's among them.
 #
 # Therefore:
 #   - no package list here may name torch, and
 #   - any package that depends on torch must not be allowed to resolve it.
-#
-# NVIDIA's DGX Spark playbook states this requirement directly: install
-# Unsloth and its dependencies with --no-deps "to avoid overwriting the
-# optimized PyTorch and CUDA libraries already present in the NGC container".
-#   https://github.com/NVIDIA/dgx-spark-playbooks/tree/main/nvidia/unsloth
 #
 # To verify a built venv honours this, the venv's torch must resolve OUTSIDE
 # the venv:
@@ -75,7 +67,8 @@ mkdir -p "$BUILD_DIR" "$OUTPUT_DIR"
 
 # The package lists are in venv-packages.txt, beside this script: the one
 # list a rebuild from thinkube-control reads too. Sections [base],
-# [fine-tuning] and [agent-dev]; one package per line; # starts a comment.
+# [fine-tuning], [meepsquared] and [agent-dev]; one package per line; #
+# starts a comment.
 PACKAGES_FILE="$(dirname "$0")/venv-packages.txt"
 if [ ! -f "$PACKAGES_FILE" ]; then
   echo "ERROR: $PACKAGES_FILE not found; the ConfigMap must carry venv-packages.txt beside build-venvs.sh" >&2
@@ -92,8 +85,9 @@ read_section() {
 
 mapfile -t BASE_PACKAGES < <(read_section base)
 mapfile -t FINETUNING_PACKAGES < <(read_section fine-tuning)
+mapfile -t MEEPSQUARED_PACKAGES < <(read_section meepsquared)
 mapfile -t AGENT_PACKAGES < <(read_section agent-dev)
-for list in BASE_PACKAGES FINETUNING_PACKAGES AGENT_PACKAGES; do
+for list in BASE_PACKAGES FINETUNING_PACKAGES MEEPSQUARED_PACKAGES AGENT_PACKAGES; do
   declare -n packages="$list"
   if [ "${#packages[@]}" -eq 0 ]; then
     echo "ERROR: $list is empty; its section is missing from $PACKAGES_FILE" >&2
@@ -101,6 +95,25 @@ for list in BASE_PACKAGES FINETUNING_PACKAGES AGENT_PACKAGES; do
   fi
   unset -n packages
 done
+
+# Both venvs see the base image's vLLM, and the fine-tuning venv runs it
+# (Meep²'s GRPO generates with it). So every pip install below is constrained
+# by the version limits of vLLM's dependency tree, which vllm-base writes to
+# /opt/thinkube/vllm-constraints.txt. pip does not resolve against packages it
+# inherits through --system-site-packages: without the constraints a venv
+# installs other versions of vLLM's dependencies, which shadow the image's and
+# break vLLM in that venv. With them, a package list that cannot coexist with
+# vLLM fails the build, and each venv is checked after its installs.
+CONSTRAINTS_FILE=/opt/thinkube/vllm-constraints.txt
+VLLM_REQUIREMENTS=/opt/thinkube/vllm_requirements.py
+for f in "$CONSTRAINTS_FILE" "$VLLM_REQUIREMENTS"; do
+  if [ ! -f "$f" ]; then
+    echo "ERROR: $f is not in the image; vllm-base writes it, and tk-jupyter-base must be built on such a vllm-base" >&2
+    exit 1
+  fi
+done
+echo "pip constraints from the image's vLLM: $(wc -l < "$CONSTRAINTS_FILE") lines in $CONSTRAINTS_FILE"
+export PIP_CONSTRAINT="$CONSTRAINTS_FILE"
 
 # causal-conv1d is NOT listed - it ships a compiled CUDA extension and is
 # installed separately below, from source. See that step for why.
@@ -149,6 +162,11 @@ verify_torch_inheritance() {
     echo "print(\"      from \" + torch_dir)"
     echo "if torch_dir.startswith(os.path.realpath(venv_path)):"
     echo "    failures.append(\"torch is installed INSIDE the venv and shadows the base image build. A package in the lists above declared a torch dependency pip was allowed to resolve. Find it and install it with --no-deps.\")"
+    echo "import vllm"
+    echo "vllm_dir = os.path.dirname(vllm.__file__)"
+    echo "print(\"    vllm \" + vllm.__version__ + \" from \" + vllm_dir)"
+    echo "if vllm_dir.startswith(os.path.realpath(venv_path)):"
+    echo "    failures.append(\"vllm is installed INSIDE the venv and shadows the base image build. A package in the lists above declared a vllm dependency pip was allowed to resolve.\")"
     echo "for mod, note in ((\"causal_conv1d_cuda\", \"causal-conv1d CUDA extension\"), (\"flash_attn_2_cuda\", \"flash-attn CUDA extension\")):"
     echo "    try:"
     echo "        importlib.import_module(mod)"
@@ -215,6 +233,33 @@ create_venv_with_base "fine-tuning"
 echo "Installing fine-tuning packages..."
 "$BUILD_DIR/fine-tuning/bin/pip" install "${FINETUNING_PACKAGES[@]}"
 
+echo "Installing Meep²..."
+"$BUILD_DIR/fine-tuning/bin/pip" install "${MEEPSQUARED_PACKAGES[@]}"
+
+# Transformer Engine: Meep²'s NVFP4 and FP8 training, on GPUs of compute
+# capability 8.9 or later. Its PyTorch extension has no prebuilt wheel for
+# the image's torch, so it is compiled here against it (--no-build-isolation),
+# with the image's nvcc and the cuDNN and NCCL headers of their PyPI packages.
+# Its prebuilt core library calls cuBLASLt functions newer than the cuBLAS
+# torch pins, so the venv carries a newer cuBLAS, which shadows the image's
+# for every process of this venv.
+NVIDIA_PYPI="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/nvidia"
+if [ "$ARCH" = "aarch64" ]; then
+  TE_CUDA_ARCHS="100;121"
+else
+  TE_CUDA_ARCHS="89;90;100;120"
+fi
+echo "Building Transformer Engine for compute capabilities $TE_CUDA_ARCHS..."
+CUDNN_PATH="$NVIDIA_PYPI/cudnn" \
+CPATH="$NVIDIA_PYPI/cudnn/include:$NVIDIA_PYPI/nccl/include" \
+LIBRARY_PATH="$NVIDIA_PYPI/cudnn/lib:$NVIDIA_PYPI/nccl/lib" \
+NVTE_FRAMEWORK=pytorch \
+NVTE_CUDA_ARCHS="$TE_CUDA_ARCHS" \
+MAX_JOBS="${MAX_JOBS:-8}" \
+"$BUILD_DIR/fine-tuning/bin/pip" install --no-build-isolation --no-cache-dir \
+  "transformer_engine[pytorch]==2.21.0"
+"$BUILD_DIR/fine-tuning/bin/pip" install --no-deps "nvidia-cublas==13.11.0.59"
+
 # causal-conv1d: compiled CUDA extension, must be built against THIS torch
 #
 # It provides the fast causal convolution used by hybrid-attention models
@@ -249,6 +294,11 @@ MAX_JOBS="${MAX_JOBS:-8}" \
   causal-conv1d
 
 verify_torch_inheritance "fine-tuning"
+
+# vLLM's dependency tree must hold inside the venv, where the venv's own
+# packages shadow the image's.
+echo ">>> Verifying vLLM's dependency tree inside fine-tuning"
+"$BUILD_DIR/fine-tuning/bin/python" "$VLLM_REQUIREMENTS" check "$CONSTRAINTS_FILE"
 package_venv "fine-tuning"
 
 # ============================================
@@ -264,6 +314,8 @@ echo "Installing openlit..."
 "$BUILD_DIR/agent-dev/bin/pip" install openlit --no-deps
 
 verify_torch_inheritance "agent-dev"
+echo ">>> Verifying vLLM's dependency tree inside agent-dev"
+"$BUILD_DIR/agent-dev/bin/python" "$VLLM_REQUIREMENTS" check "$CONSTRAINTS_FILE"
 package_venv "agent-dev"
 
 # ============================================
@@ -278,7 +330,7 @@ echo "Output directory: $OUTPUT_DIR"
 ls -lh "$OUTPUT_DIR"
 echo ""
 echo "Venvs built:"
-echo "  - fine-tuning: Base ML + fine-tuning packages"
+echo "  - fine-tuning: Base ML + fine-tuning packages + Meep²"
 echo "  - agent-dev: Base ML + agent frameworks"
 echo ""
 echo "Users who only need PyTorch/transformers use the system Python directly."
