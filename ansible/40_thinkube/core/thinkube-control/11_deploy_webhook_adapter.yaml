@@ -100,11 +100,6 @@
               logging.basicConfig(level=logging.INFO)
               logger = logging.getLogger(__name__)
 
-              # The Kubernetes API and Harbor are called without certificate
-              # checks (verify=False); one warning per request would bury the log.
-              import urllib3
-              urllib3.disable_warnings()
-
               def required(name):
                   value = os.environ.get(name)
                   if not value:
@@ -153,6 +148,10 @@
               SUPERSEDED = 'thinkube.io/deploy-superseded-by'
 
 
+              # The Kubernetes API's certificate is signed by the cluster's CA,
+              # which every pod receives with its service account token
+              K8S_CA = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt'
+
               def k8s_headers():
                   with open('/var/run/secrets/kubernetes.io/serviceaccount/token') as f:
                       return {'Authorization': f'Bearer {f.read()}'}
@@ -172,7 +171,7 @@
                   response = requests.get(
                       f'{WORKFLOWS_API}/workflows',
                       params={'labelSelector': f"thinkube.io/app-name in ({','.join(candidates)})"},
-                      headers=k8s_headers(), verify=False, timeout=10)
+                      headers=k8s_headers(), verify=K8S_CA, timeout=10)
                   if response.status_code != 200:
                       raise Retryable(f"listing workflows answered {response.status_code}")
                   builds = {}
@@ -193,7 +192,7 @@
                   name their container: apps and components with container_name,
                   thinkube-control with component."""
                   response = requests.get(f'{WORKFLOWS_API}/workflowtemplates/{app_name}-build',
-                                          headers=k8s_headers(), verify=False, timeout=5)
+                                          headers=k8s_headers(), verify=K8S_CA, timeout=5)
                   if response.status_code != 200:
                       raise Retryable(f"WorkflowTemplate {app_name}-build answered {response.status_code}")
                   containers = []
@@ -217,13 +216,13 @@
                       f"{WORKFLOWS_API}/workflows/{build['name']}",
                       json={'metadata': {'annotations': {SUPERSEDED: newer['name']}}},
                       headers={**k8s_headers(), 'Content-Type': 'application/merge-patch+json'},
-                      verify=False, timeout=10)
+                      verify=K8S_CA, timeout=10)
                   if response.status_code != 200:
                       raise Retryable(f"annotating {build['name']} answered {response.status_code}")
               def check_harbor_image(project, repo, tag):
                   """True when the image is in Harbor, False when Harbor says it is not; any other answer raises."""
                   url = f"{HARBOR_URL}/api/v2.0/projects/{project}/repositories/{repo}/artifacts/{tag}"
-                  response = requests.get(url, auth=(HARBOR_USER, HARBOR_PASSWORD), verify=False, timeout=10)
+                  response = requests.get(url, auth=(HARBOR_USER, HARBOR_PASSWORD), timeout=10)
                   if response.status_code == 200:
                       return True
                   if response.status_code == 404:
@@ -671,7 +670,7 @@
           targets:
             - type: "http"
               address: "https://{{ adapter_name }}.{{ domain_name }}/webhook"
-              skip_cert_verify: true
+              skip_cert_verify: false
           event_types:
             - "PUSH_ARTIFACT"
       register: webhook_create
