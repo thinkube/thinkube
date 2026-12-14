@@ -31,7 +31,9 @@
 #     code-server can reach them
 #
 # Requirements:
-#   - Ubuntu 24.04 LTS, 16 cores, 64 GB RAM, 1 TB disk per worker
+#   - Ubuntu 24.04 LTS, amd64 or arm64, per worker
+#   - More CPU and memory than the kubelet reserves on the worker
+#     (kubelet_* below): at least 2 CPUs and more than 8 GiB of memory
 #   - Control plane already initialised by 10_install_k8s.yaml
 #   - UFW enabled on the worker
 #
@@ -78,6 +80,18 @@
     containerd_apt_version: "2.2.4-1"
     helm_install_version: "v3.16.4"
 
+    # What the kubelet keeps for the system, for itself and as the hard
+    # eviction margin (kubeadm-join-config.yaml.j2). The worker's minimum
+    # CPU and memory are derived from these: a node that has no more than
+    # this has nothing left for pods.
+    kubelet_system_reserved_cpu_m: 500
+    kubelet_kube_reserved_cpu_m: 500
+    kubelet_system_reserved_memory_gi: 4
+    kubelet_kube_reserved_memory_gi: 2
+    kubelet_eviction_hard_memory_gi: 2
+    worker_reserved_cpu_m: "{{ kubelet_system_reserved_cpu_m | int + kubelet_kube_reserved_cpu_m | int }}"
+    worker_reserved_memory_mb: "{{ (kubelet_system_reserved_memory_gi | int + kubelet_kube_reserved_memory_gi | int + kubelet_eviction_hard_memory_gi | int) * 1024 }}"
+
   pre_tasks:
     - name: Verify required variables exist
       ansible.builtin.fail:
@@ -97,9 +111,10 @@
         - overlay_subnet_prefix
 
 
-    # The same OS as the control plane (10_install_k8s.yaml), and one of the
-    # two architectures the platform's images are built for. No CPU or RAM
-    # minimum is defined for a worker.
+    # The same OS as the control plane (10_install_k8s.yaml), one of the
+    # two architectures the platform's images are built for, and more CPU
+    # and memory than the kubelet reserves on the node. These run before
+    # any task changes the worker.
     - name: Verify OS is Ubuntu 24.04
       ansible.builtin.fail:
         msg: "A worker needs Ubuntu 24.04 LTS ({{ inventory_hostname }} has {{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }})"
@@ -109,6 +124,25 @@
       ansible.builtin.fail:
         msg: "A worker must be amd64 (x86_64) or arm64 (aarch64); {{ inventory_hostname }} is {{ ansible_facts.architecture }}"
       when: ansible_facts.architecture not in ['x86_64', 'aarch64']
+
+    - name: Verify the worker has more CPU than the kubelet reserves
+      ansible.builtin.fail:
+        msg: >-
+          A worker needs more than {{ worker_reserved_cpu_m | int / 1000 }} CPUs,
+          the CPU the kubelet reserves for the system and itself
+          ({{ worker_reserved_cpu_m }}m); {{ inventory_hostname }} has
+          {{ ansible_facts.processor_vcpus }}
+      when: (ansible_facts.processor_vcpus | int) * 1000 <= worker_reserved_cpu_m | int
+
+    - name: Verify the worker has more memory than the kubelet reserves
+      ansible.builtin.fail:
+        msg: >-
+          A worker needs more than {{ (worker_reserved_memory_mb | int / 1024) | round(1) }} GiB
+          of memory, what the kubelet reserves for the system, for itself and as
+          the eviction margin; {{ inventory_hostname }} has
+          {{ (ansible_facts.memtotal_mb / 1024) | round(1) }} GiB
+      when: ansible_facts.memtotal_mb | int <= worker_reserved_memory_mb | int
+
   tasks:
     # =====================================================================
     # UFW firewall configuration (worker scope — no etcd / scheduler ports)
