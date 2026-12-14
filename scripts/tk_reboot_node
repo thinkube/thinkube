@@ -9,17 +9,26 @@ Usage: tk_reboot_node <node> [--dry-run]
 
 1. Lists the workloads whose ready pods all run on the node, and splits
    them into those that can run elsewhere and those that cannot (a volume
-   bound to the node's disk, or a node selector for it).
+   bound to the node's disk, a node selector for it, or a GPU: where GPU
+   work runs is Thinkube Control's decision, not this script's). The
+   running pods of Jobs and Argo Workflows on the node are listed apart:
+   they stop with the reboot.
 2. Asks once, naming the node and what will be unavailable. The control
    plane is asked a second time: the API server and the platform's
    databases stop with it.
 3. Cordons the node and restarts the movable workloads, so they start on
    other nodes.
-4. Reboots the node with tk_ssh and waits until it is Ready again.
-5. Waits until the node's CSI drivers are registered, then deletes the pods
-   with node-local volumes that are stuck: a volume mounted before its CSI
-   driver registered is never retried.
-6. Uncordons the node and reports every listed workload.
+4. Reboots the node with tk_ssh and waits until it reports a new boot ID
+   and is Ready.
+5. Waits until the node's CSI drivers are registered, gives the kubelet
+   STUCK_GRACE to bring its pods back, then force-deletes the pods still
+   in phase Unknown: a volume mounted before its CSI driver registered is
+   never retried, and a normal delete of such a pod does not finish.
+6. Uncordons the node, waits until every listed workload is ready again,
+   and exits with an error naming those that are not.
+
+It refuses to run when its own pod is on the node: the reboot would stop
+it halfway, with the node cordoned.
 
 --dry-run lists and plans, prints the question it would ask, and changes
 nothing.
@@ -36,7 +45,9 @@ KUBECTL = shutil.which("kubectl")
 TK_SSH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tk_ssh")
 CONTROL_PLANE_LABEL = "node-role.kubernetes.io/control-plane"
 READY_TIMEOUT = 20 * 60
+STUCK_GRACE = 120
 ROLLOUT_TIMEOUT = "300s"
+GPU_RESOURCES = ("nvidia.com/gpu", "amd.com/gpu")
 
 
 def kubectl_json(*args):
@@ -53,9 +64,32 @@ def kubectl(*args):
     return out.stdout.strip()
 
 
-def node_ready(node):
-    conditions = kubectl_json("get", "node", node)["status"]["conditions"]
-    return any(c["type"] == "Ready" and c["status"] == "True" for c in conditions)
+def node_state(node):
+    """(boot ID, Ready) of the node, or None while the API server does not
+    answer: during a control-plane reboot it is down."""
+    out = subprocess.run([KUBECTL, "get", "node", node, "-o", "json"],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        return None
+    status = json.loads(out.stdout)["status"]
+    ready = any(c["type"] == "Ready" and c["status"] == "True" for c in status["conditions"])
+    return status["nodeInfo"]["bootID"], ready
+
+
+def own_node():
+    """The node this script's pod runs on, or None outside a pod."""
+    namespace_file = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+    if not os.path.exists(namespace_file):
+        return None
+    with open(namespace_file) as f:
+        namespace = f.read().strip()
+    return kubectl_json("get", "pod", os.environ["HOSTNAME"], "-n", namespace)["spec"]["nodeName"]
+
+
+def uses_gpu(pod):
+    return any(r in c.get("resources", {}).get(k, {})
+               for c in pod["spec"].get("containers", [])
+               for k in ("requests", "limits") for r in GPU_RESOURCES)
 
 
 def workload_of(pod, replica_sets):
@@ -140,6 +174,7 @@ def plan(node):
 
     ready_nodes = {}
     on_node = {}
+    stopped = []
     for pod in pods:
         if pod.get("status", {}).get("phase") in ("Succeeded", "Failed"):
             continue
@@ -148,7 +183,11 @@ def plan(node):
         if pod["metadata"].get("labels", {}).get("app.kubernetes.io/name") == "juicefs-mount":
             continue
         key = workload_of(pod, replica_sets)
-        if key[0] in ("DaemonSet", "Job", "Node"):
+        if key[0] in ("DaemonSet", "Node"):
+            continue
+        if key[0] in ("Job", "Workflow"):
+            if pod["spec"].get("nodeName") == node:
+                stopped.append((key, pod["metadata"]["name"], uses_gpu(pod)))
             continue
         if pod_is_ready(pod):
             ready_nodes.setdefault(key, set()).add(pod["spec"].get("nodeName"))
@@ -161,11 +200,13 @@ def plan(node):
             shared.append(key)
             continue
         reasons = {r for r in (local_volume_reason(p, node, pvcs, pvs, other_nodes) for p in node_pods) if r}
+        if any(uses_gpu(p) for p in node_pods):
+            reasons.add("uses a GPU; Thinkube Control places GPU work")
         if reasons or key[0] in ("Pod", "ReplicaSet"):
             unmovable.append((key, "; ".join(sorted(reasons)) or "no controller to start it elsewhere"))
         else:
             movable.append(key)
-    return movable, unmovable, shared
+    return movable, unmovable, shared, sorted(stopped)
 
 
 def name(key):
@@ -178,14 +219,18 @@ def ask(question, expected):
         sys.exit("Stopped: nothing was changed.")
 
 
-def wait_ready(node, ready):
+def wait_rebooted(node, old_boot_id):
+    """Waits until the node reports a boot ID other than old_boot_id and is
+    Ready. The boot ID changes even when the node comes back before the
+    control plane marks it NotReady."""
     deadline = time.time() + READY_TIMEOUT
     while time.time() < deadline:
-        if node_ready(node) == ready:
+        state = node_state(node)
+        if state and state[0] != old_boot_id and state[1]:
             return
         time.sleep(10)
-    sys.exit(f"ERROR: {node} did not become {'Ready' if ready else 'NotReady'} "
-             f"within {READY_TIMEOUT // 60} minutes; it is still cordoned.")
+    sys.exit(f"ERROR: {node} did not come back Ready with a new boot ID within "
+             f"{READY_TIMEOUT // 60} minutes; it is still cordoned.")
 
 
 def needed_csi_drivers(node, pvs):
@@ -204,6 +249,36 @@ def wait_csi(node, drivers):
              f"it is still cordoned.")
 
 
+def force_delete_stuck(node):
+    """Force-deletes the pods on the node still in phase Unknown, and
+    returns their names."""
+    deleted = []
+    for pod in kubectl_json("get", "pods", "-A", "--field-selector", f"spec.nodeName={node}")["items"]:
+        if pod.get("status", {}).get("phase") == "Unknown":
+            ns, pod_name = pod["metadata"]["namespace"], pod["metadata"]["name"]
+            print(f"Force-deleting pod {ns}/{pod_name}: still Unknown {STUCK_GRACE}s after the CSI drivers registered")
+            kubectl("delete", "pod", pod_name, "-n", ns, "--force", "--grace-period=0")
+            deleted.append(f"{ns}/{pod_name}")
+    return deleted
+
+
+def workload_ready(kind, ns, wl):
+    status = kubectl_json("get", kind.lower(), wl, "-n", ns)["status"]
+    return status.get("readyReplicas", 0), status.get("replicas", 0)
+
+
+def wait_workloads(keys):
+    """Waits until every workload has all its replicas ready; returns those
+    that do not within READY_TIMEOUT."""
+    pending = [k for k in keys if k[0] in ("Deployment", "StatefulSet")]
+    deadline = time.time() + READY_TIMEOUT
+    while pending and time.time() < deadline:
+        pending = [k for k in pending if (lambda r: r[0] < r[1])(workload_ready(*k))]
+        if pending:
+            time.sleep(15)
+    return pending
+
+
 def main():
     args = [a for a in sys.argv[1:] if a != "--dry-run"]
     dry_run = "--dry-run" in sys.argv[1:]
@@ -214,8 +289,9 @@ def main():
         sys.exit("ERROR: kubectl is not on the PATH; run tk_reboot_node from the Thinkube IDE terminal")
     node_obj = kubectl_json("get", "node", node)
     is_control_plane = CONTROL_PLANE_LABEL in node_obj["metadata"].get("labels", {})
+    here = own_node()
 
-    movable, unmovable, shared = plan(node)
+    movable, unmovable, shared, stopped = plan(node)
     print(f"Node {node}{' (control plane)' if is_control_plane else ''}")
     print(f"\nMoved to other nodes before the reboot ({len(movable)}):")
     for key in movable:
@@ -226,17 +302,29 @@ def main():
     print(f"\nKeep serving from other nodes ({len(shared)}):")
     for key in shared:
         print(f"  {name(key)}")
+    print(f"\nRunning Job and Workflow pods that stop with the reboot ({len(stopped)}):")
+    for key, pod_name, gpu in stopped:
+        print(f"  {name(key)}: pod {pod_name}{' (uses a GPU)' if gpu else ''}")
     print("\nDaemonSet pods and JuiceFS mount pods on the node stop and start again with it.")
 
     question = (f"Reboot {node}? {len(unmovable)} workload(s) above are unavailable "
-                f"until it is back.")
+                f"until it is back, and {len(stopped)} running Job or Workflow pod(s) stop.")
+    refusal = None
+    if here == node:
+        refusal = (f"this script runs in pod {os.environ['HOSTNAME']} on {node}: the reboot "
+                   f"would stop it with {node} cordoned. Run it from a pod on another node, "
+                   f"or from the installer host.")
     if dry_run:
         print(f"\nThe question it would ask: {question}")
         if is_control_plane:
             print(f"And: {node} is the control plane: the API server, PostgreSQL and "
                   f"Thinkube Control stop until it is back.")
+        if refusal:
+            print(f"It would stop here: {refusal}")
         print("Dry run: nothing was changed.")
         return
+    if refusal:
+        sys.exit(f"ERROR: {refusal}")
 
     ask(question, node)
     if is_control_plane:
@@ -246,6 +334,7 @@ def main():
     pvs = {v["metadata"]["name"]: v for v in kubectl_json("get", "pv")["items"]}
     drivers = needed_csi_drivers(node, pvs)
 
+    old_boot_id = node_obj["status"]["nodeInfo"]["bootID"]
     print(kubectl("cordon", node))
     for kind, ns, wl in movable:
         kubectl("rollout", "restart", f"{kind.lower()}/{wl}", "-n", ns)
@@ -254,28 +343,25 @@ def main():
 
     reboot = subprocess.run([TK_SSH, node, "sudo systemctl reboot"], capture_output=True, text=True)
     print(f"Reboot requested ({reboot.returncode}): {reboot.stdout.strip()[-200:]}")
-    wait_ready(node, False)
-    wait_ready(node, True)
-    print(f"{node} is Ready.")
+    wait_rebooted(node, old_boot_id)
+    print(f"{node} rebooted and is Ready.")
     if drivers:
         wait_csi(node, drivers)
         print(f"CSI drivers registered: {', '.join(sorted(drivers))}")
-
-    for pod in kubectl_json("get", "pods", "-A", "--field-selector", f"spec.nodeName={node}")["items"]:
-        phase = pod.get("status", {}).get("phase")
-        if phase == "Unknown" or (phase == "Pending" and pod["metadata"].get("deletionTimestamp")):
-            ns, pod_name = pod["metadata"]["namespace"], pod["metadata"]["name"]
-            print(f"Deleting stuck pod {ns}/{pod_name} ({phase})")
-            kubectl("delete", "pod", pod_name, "-n", ns, "--force", "--grace-period=0")
+    time.sleep(STUCK_GRACE)
+    force_delete_stuck(node)
 
     print(kubectl("uncordon", node))
-    time.sleep(30)
+    listed = movable + [k for k, _ in unmovable]
+    not_ready = wait_workloads(listed)
     print("\nWorkloads after the reboot:")
-    for kind, ns, wl in movable + [k for k, _ in unmovable]:
-        if kind in ("Pod", "ReplicaSet"):
-            continue
-        status = kubectl_json("get", kind.lower(), wl, "-n", ns)["status"]
-        print(f"  {kind} {ns}/{wl}: {status.get('readyReplicas', 0)}/{status.get('replicas', 0)} ready")
+    for kind, ns, wl in listed:
+        if kind in ("Deployment", "StatefulSet"):
+            ready, replicas = workload_ready(kind, ns, wl)
+            print(f"  {kind} {ns}/{wl}: {ready}/{replicas} ready")
+    if not_ready:
+        sys.exit(f"ERROR: not ready {READY_TIMEOUT // 60} minutes after the reboot: "
+                 + ", ".join(name(k) for k in not_ready))
 
 
 if __name__ == "__main__":
