@@ -127,7 +127,6 @@ Tools: pgadmin, valkey, knative
 - **gitea/** - Gitea API interactions
 - **oauth2_proxy/** - OAuth2 proxy setup
 - **valkey/** - Cache deployment
-- **waiting_for_image/** - Image availability polling
 
 ### Key Variables
 
