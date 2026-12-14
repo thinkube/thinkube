@@ -1137,87 +1137,20 @@ singleuser:
           set -e
           echo "Setting up virtualenv kernels (local storage - fast I/O)..."
 
-          # Configuration
-          VENVS_VERSION="{{ jupyter_venvs_version }}"
-          GITHUB_REPO="thinkube/thinkube-venvs"
-          GITHUB_RELEASE_URL="https://github.com/$GITHUB_REPO/releases/download/$VENVS_VERSION"
+          # The release is installed by the same script the deploy runs on
+          # every node (install-venvs.sh, ConfigMap jupyter-venvs-install).
+          VENVS_BASE="/home/thinkube/venvs" \
+          VENVS_VERSION="{{ jupyter_venvs_version }}" \
+          GPU_VENVS="{{ venv_gpu_sections | join(' ') }}" \
+            bash /venvs-install/install-venvs.sh
 
-          # Detect architecture
-          ARCH=$(uname -m)
-          if [ "$ARCH" = "aarch64" ]; then
+          VENVS_BASE="/home/thinkube/venvs"
+          if [ "$(uname -m)" = "aarch64" ]; then
             ARCH_DIR="arm64"
           else
             ARCH_DIR="amd64"
           fi
-          echo "Detected architecture: $ARCH_DIR"
-          echo "Venvs version: $VENVS_VERSION"
-
-          VENVS_BASE="/home/thinkube/venvs"
           VENVS_ARCH_DIR="$VENVS_BASE/$ARCH_DIR"
-
-          # The spawner says whether this node has a Thinkube GPU. A venv that
-          # needs one (venv_gpu_sections in vars/venvs.yaml) is kept only there:
-          # elsewhere it is not downloaded, and a copy left from before is removed
-          # with its kernel.
-          if [ "$NODE_HAS_GPU" != "yes" ] && [ "$NODE_HAS_GPU" != "no" ]; then
-            echo "ERROR: NODE_HAS_GPU is '$NODE_HAS_GPU'; the spawner sets it to yes or no from the node it chose" >&2
-            exit 1
-          fi
-          GPU_VENVS="{{ venv_gpu_sections | join(' ') }}"
-          SYSTEM_VENVS=""
-          for venv in fine-tuning agent-dev; do
-            if [ "$NODE_HAS_GPU" = "no" ] && [[ " $GPU_VENVS " == *" $venv "* ]]; then
-              echo "No Thinkube GPU on this node: $venv is not set up here"
-              rm -rf "$VENVS_ARCH_DIR/$venv" "$VENVS_BASE/share/jupyter/kernels/$venv"
-            else
-              SYSTEM_VENVS="$SYSTEM_VENVS $venv"
-            fi
-          done
-
-          # A venv is downloaded when the installed version is another one, or
-          # when this node does not have it yet
-          VERSION_FILE="$VENVS_ARCH_DIR/.version"
-          CURRENT_VERSION=""
-          [ -f "$VERSION_FILE" ] && CURRENT_VERSION="$(cat $VERSION_FILE)"
-          MISSING_VENVS=""
-          for venv in $SYSTEM_VENVS; do
-            if [ "$CURRENT_VERSION" != "$VENVS_VERSION" ] || [ ! -f "$VENVS_ARCH_DIR/$venv/bin/python" ]; then
-              MISSING_VENVS="$MISSING_VENVS $venv"
-            fi
-          done
-          if [ -z "$MISSING_VENVS" ]; then
-            echo "Venvs $VENVS_VERSION already installed for $ARCH_DIR"
-          else
-            echo "Downloading venvs $VENVS_VERSION for $ARCH_DIR:$MISSING_VENVS"
-            mkdir -p "$VENVS_ARCH_DIR"
-
-            # Download and extract each system venv directly to local storage (fast!)
-            for venv in $MISSING_VENVS; do
-              TARBALL_URL="$GITHUB_RELEASE_URL/$ARCH_DIR-$venv.tar.gz"
-              echo "  Downloading $venv..."
-
-              # Remove any existing incomplete venv first
-              rm -rf "$VENVS_ARCH_DIR/$venv" 2>/dev/null || true
-
-              # Extract directly to local storage (hostPath = fast local disk)
-              # A failed download stops the server start; the version file is
-              # written only after every venv is in place, so the next start
-              # tries again.
-              if ! curl -fsSL "$TARBALL_URL" | tar -xzf - -C "$VENVS_ARCH_DIR/"; then
-                echo "ERROR: could not download and extract $venv from $TARBALL_URL" >&2
-                exit 1
-              fi
-              echo "    ✓ $venv downloaded and extracted"
-            done
-
-            # Record installed version
-            echo "$VENVS_VERSION" > "$VERSION_FILE"
-            echo "Venvs $VENVS_VERSION installed for $ARCH_DIR"
-          fi
-
-          # Create symlink to current architecture
-          ln -sfn "$VENVS_ARCH_DIR" "$VENVS_BASE/current"
-          echo "Created symlink: $VENVS_BASE/current -> $ARCH_DIR"
 
           # Register each venv as a Jupyter kernel (system venvs + custom venvs)
           # Use --prefix to install kernels to shared venvs volume (accessible by main container)
@@ -1339,6 +1272,8 @@ singleuser:
       volumeMounts:
         - name: venvs
           mountPath: /home/thinkube/venvs
+        - name: venvs-install
+          mountPath: /venvs-install
       securityContext:
         runAsUser: 0  # Need root to create symlinks and fix permissions
 
@@ -1404,6 +1339,12 @@ singleuser:
     - name: service-discovery-script
       configMap:
         name: jupyter-service-discovery-script
+        defaultMode: 0755
+
+    # The script that installs the venvs release (from ConfigMap)
+    - name: venvs-install
+      configMap:
+        name: jupyter-venvs-install
         defaultMode: 0755
 
     # Service config output (shared between init container and main container)

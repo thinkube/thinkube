@@ -259,6 +259,20 @@
             service-discovery-init.sh: |
               {{ lookup('file', playbook_dir + '/templates/service-discovery-init.sh') }}
 
+    - name: Create the ConfigMap of the venvs install script
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: jupyter-venvs-install
+            namespace: "{{ jupyterhub_namespace }}"
+          data:
+            install-venvs.sh: |
+              {{ lookup('file', playbook_dir + '/templates/install-venvs.sh') }}
+
     - name: Create ServiceAccount for service discovery
       kubernetes.core.k8s:
         kubeconfig: "{{ kubeconfig }}"
@@ -474,6 +488,121 @@
           type: Ready
           status: "True"
         wait_timeout: 300
+
+    # The venvs release is installed on every node at deploy time, so work
+    # that uses a venv without a notebook server (Forge's trainings) finds the
+    # release this deploy names. Each node's Job asks Thinkube Control whether
+    # the node has a Thinkube GPU, as the spawner does for a notebook server.
+    - name: Remove the venvs install Jobs of an earlier deploy
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        state: absent
+        api_version: batch/v1
+        kind: Job
+        namespace: "{{ jupyterhub_namespace }}"
+        name: "venvs-install-{{ item.metadata.name }}"
+        delete_options:
+          propagationPolicy: Foreground
+        wait: true
+      loop: "{{ cluster_nodes.resources }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+
+    - name: Install the venvs release on each node
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        state: present
+        definition:
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: "venvs-install-{{ item.metadata.name }}"
+            namespace: "{{ jupyterhub_namespace }}"
+          spec:
+            backoffLimit: 0
+            ttlSecondsAfterFinished: 86400
+            template:
+              spec:
+                restartPolicy: Never
+                nodeSelector:
+                  kubernetes.io/hostname: "{{ item.metadata.name }}"
+                containers:
+                  - name: install-venvs
+                    image: "{{ harbor_registry }}/library/tk-jupyter-base:latest"
+                    imagePullPolicy: Always
+                    securityContext:
+                      runAsUser: 0
+                    env:
+                      - name: NODE_NAME
+                        value: "{{ item.metadata.name }}"
+                      - name: VENVS_BASE
+                        value: /home/thinkube/venvs
+                      - name: VENVS_VERSION
+                        value: "{{ jupyter_venvs_version }}"
+                      - name: GPU_VENVS
+                        value: "{{ venv_gpu_sections | join(' ') }}"
+                    command:
+                      - bash
+                      - -c
+                      - |
+                        set -e
+                        NODE_HAS_GPU=$(python3 - <<'PY'
+                        import json, os, urllib.request
+                        url = "http://backend.thinkube-control.svc.cluster.local:8000/api/v1/cluster/resources"
+                        nodes = json.load(urllib.request.urlopen(url, timeout=10))
+                        node = next((n for n in nodes if n["name"] == os.environ["NODE_NAME"]), None)
+                        if node is None:
+                            raise SystemExit(f"thinkube-control does not list the node {os.environ['NODE_NAME']}")
+                        print("yes" if node["capacity"]["gpu"] > 0 else "no")
+                        PY
+                        )
+                        echo "$NODE_NAME has a Thinkube GPU: $NODE_HAS_GPU"
+                        NODE_HAS_GPU="$NODE_HAS_GPU" bash /venvs-install/install-venvs.sh
+                    volumeMounts:
+                      - name: venvs
+                        mountPath: /home/thinkube/venvs
+                      - name: venvs-install
+                        mountPath: /venvs-install
+                volumes:
+                  - name: venvs
+                    hostPath:
+                      path: /var/lib/jupyterhub-venvs
+                      type: DirectoryOrCreate
+                  - name: venvs-install
+                    configMap:
+                      name: jupyter-venvs-install
+                      defaultMode: 0755
+      loop: "{{ cluster_nodes.resources }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+
+    - name: Wait for the venvs install on each node
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        api_version: batch/v1
+        kind: Job
+        namespace: "{{ jupyterhub_namespace }}"
+        name: "venvs-install-{{ item.metadata.name }}"
+      register: venvs_install_job
+      until: >-
+        venvs_install_job.resources | length > 0 and
+        ((venvs_install_job.resources[0].status.succeeded | default(0)) > 0 or
+         (venvs_install_job.resources[0].status.failed | default(0)) > 0)
+      retries: 90
+      delay: 20
+      loop: "{{ cluster_nodes.resources }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+
+    - name: Stop when the venvs install failed on a node
+      ansible.builtin.fail:
+        msg: >-
+          The venvs install failed on {{ item.item.metadata.name }}: kubectl logs -n {{ jupyterhub_namespace }}
+          job/venvs-install-{{ item.item.metadata.name }}
+      when: (item.resources[0].status.succeeded | default(0)) == 0
+      loop: "{{ venvs_install_job.results }}"
+      loop_control:
+        label: "{{ item.item.metadata.name }}"
 
     # Step 11: Clean up temporary directory
     - name: Clean up temporary directory
