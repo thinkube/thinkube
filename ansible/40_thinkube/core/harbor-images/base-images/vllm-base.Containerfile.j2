@@ -65,6 +65,15 @@ RUN case "${TARGETARCH}" in \
         "vllm @ https://github.com/thinkube/tk-vllm-wheels/releases/download/{{ vllm_wheel_release }}/vllm-{{ vllm_wheel_version | urlencode }}-cp312-cp312-linux_${WHEEL_ARCH}.whl" && \
     if [ ! -x "${CUDA_HOME}/bin/nvcc" ]; then echo "nvcc is not at ${CUDA_HOME}/bin/nvcc: vLLM's dependencies no longer install it there" >&2; exit 1; fi
 
+# The PyPI CUDA runtime ships only versioned libraries (libcudart.so.13). A CUDA
+# extension built with torch.utils.cpp_extension links with -lcudart, which
+# needs the unversioned name: the links make CUDA_HOME usable for such builds.
+RUN for lib in cudart nvrtc; do \
+        versioned=$(ls "${CUDA_HOME}"/lib/lib${lib}.so.[0-9]* | head -1) && \
+        [ -n "$versioned" ] && ln -sf "$(basename "$versioned")" "${CUDA_HOME}/lib/lib${lib}.so" || \
+        { echo "lib${lib}.so.* is not in ${CUDA_HOME}/lib" >&2; exit 1; }; \
+    done
+
 # FlashInfer's prebuilt kernels, so a model load does not compile them. Compiled
 # at load time they need several GB beyond the model's own memory, which a pod
 # sized from the model's calibration does not have. One package per GPU family,
@@ -92,6 +101,13 @@ RUN echo "=== Verifying vLLM Installation ===" && \
     python3 -c "import torch; assert 'cpu' not in torch.__version__, f'FATAL: torch is CPU-only ({torch.__version__})'; print(f'✓ CUDA version: {torch.version.cuda}')" && \
     nvcc --version | tail -1 && \
     echo "=== Installation Verified ==="
+
+# The version limits of vLLM's dependency tree, for every install on top of
+# this image: tk-jupyter-base and the fine-tuning venv install under them and
+# check them (vllm_requirements.py says how). Written and checked here first.
+COPY files/vllm_requirements.py /opt/thinkube/vllm_requirements.py
+RUN python3 /opt/thinkube/vllm_requirements.py write /opt/thinkube/vllm-constraints.txt && \
+    python3 /opt/thinkube/vllm_requirements.py check /opt/thinkube/vllm-constraints.txt
 
 # Set application environment variables
 ENV PYTHONPATH=/app
