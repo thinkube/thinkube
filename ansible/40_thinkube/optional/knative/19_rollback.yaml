@@ -31,7 +31,6 @@
     knative_namespaces:
       - knative-serving
       - knative-eventing
-      - kourier-system
       - kn
     timeout: 240  # Long timeout for deletion operations
 
@@ -67,9 +66,9 @@
     - name: Remove Knative webhooks
       ansible.builtin.shell: |
         set -e
-        # Delete webhooks that might block operations (may not exist)
-        {{ kubectl_bin }} delete mutatingwebhookconfiguration --all --ignore-not-found=true
-        {{ kubectl_bin }} delete validatingwebhookconfiguration --all --ignore-not-found=true
+        # Only Knative's own webhooks; other components' webhooks stay
+        {{ kubectl_bin }} delete mutatingwebhookconfiguration -l 'app.kubernetes.io/name in (knative-serving,knative-eventing)' --ignore-not-found=true
+        {{ kubectl_bin }} delete validatingwebhookconfiguration -l 'app.kubernetes.io/name in (knative-serving,knative-eventing)' --ignore-not-found=true
       environment:
         KUBECONFIG: "{{ kubeconfig }}"
       changed_when: true
@@ -91,9 +90,9 @@
     - name: Remove Knative ClusterRoles and ClusterRoleBindings
       ansible.builtin.shell: |
         set -e
-        # Delete all Knative cluster-wide RBAC resources
-        {{ kubectl_bin }} get clusterrole -o name | grep knative | xargs -r {{ kubectl_bin }} delete --ignore-not-found=true
-        {{ kubectl_bin }} get clusterrolebinding -o name | grep knative | xargs -r {{ kubectl_bin }} delete --ignore-not-found=true
+        # Every cluster-wide role and binding the Knative manifests label as theirs
+        {{ kubectl_bin }} delete clusterrolebinding -l 'app.kubernetes.io/name in (knative-serving,knative-eventing)' --ignore-not-found=true
+        {{ kubectl_bin }} delete clusterrole -l 'app.kubernetes.io/name in (knative-serving,knative-eventing)' --ignore-not-found=true
       environment:
         KUBECONFIG: "{{ kubeconfig }}"
       changed_when: true
@@ -105,9 +104,6 @@
         # Delete any Knative-related HTTPRoutes
         {{ kubectl_bin }} delete httproute -l knative.dev/route=true --all-namespaces --ignore-not-found=true
         {{ kubectl_bin }} delete httproute -l serving.knative.dev/route=true --all-namespaces --ignore-not-found=true
-        # Delete specific HTTPRoutes in kourier-system if they exist
-        {{ kubectl_bin }} delete httproute knative-wildcard-httproute -n kourier-system --ignore-not-found=true
-        {{ kubectl_bin }} delete httproute knative-direct-httproute -n kourier-system --ignore-not-found=true
       environment:
         KUBECONFIG: "{{ kubeconfig }}"
       changed_when: true
@@ -116,7 +112,7 @@
     - name: Delete HorizontalPodAutoscalers blocking deployment deletion
       ansible.builtin.shell: |
         set -e
-        for NS in knative-serving knative-eventing kourier-system; do
+        for NS in knative-serving knative-eventing; do
           echo "Deleting HPAs in $NS..."
           {{ kubectl_bin }} delete hpa --all -n $NS --ignore-not-found=true || true
         done
@@ -128,7 +124,7 @@
     - name: Delete PodDisruptionBudgets blocking pod eviction
       ansible.builtin.shell: |
         set -e
-        for NS in knative-serving knative-eventing kourier-system; do
+        for NS in knative-serving knative-eventing; do
           echo "Deleting PDBs in $NS..."
           {{ kubectl_bin }} delete pdb --all -n $NS --ignore-not-found=true || true
         done
@@ -140,7 +136,7 @@
     - name: Delete coordination leases
       ansible.builtin.shell: |
         set -e
-        for NS in knative-serving knative-eventing kourier-system; do
+        for NS in knative-serving knative-eventing; do
           echo "Deleting leases in $NS..."
           {{ kubectl_bin }} delete lease --all -n $NS --ignore-not-found=true || true
         done
@@ -153,7 +149,7 @@
       ansible.builtin.shell: |
         set -e
         # Delete all deployments to trigger pod deletion
-        for NS in knative-serving knative-eventing kourier-system; do
+        for NS in knative-serving knative-eventing; do
           if {{ kubectl_bin }} get namespace $NS &>/dev/null; then
             echo "Deleting deployments in $NS..."
             {{ kubectl_bin }} delete deployment --all -n $NS --timeout=60s --ignore-not-found=true
@@ -168,7 +164,7 @@
       ansible.builtin.shell: |
         set -e
         # Delete all services
-        for NS in knative-serving knative-eventing kourier-system; do
+        for NS in knative-serving knative-eventing; do
           if {{ kubectl_bin }} get pods -n $NS --no-headers 2>/dev/null | grep -q .; then
             echo "Deleting services in $NS..."
             {{ kubectl_bin }} delete service --all -n $NS --timeout=60s --ignore-not-found=true
@@ -182,7 +178,7 @@
     - name: Force delete all stuck pods in Knative namespaces
       ansible.builtin.shell: |
         set -e
-        for NS in knative-serving knative-eventing kourier-system; do
+        for NS in knative-serving knative-eventing; do
           echo "Force deleting pods in $NS..."
           PODS=$({{ kubectl_bin }} get pods -n $NS --no-headers 2>/dev/null | awk '{print $1}' || true)
           if [ -n "$PODS" ]; then
@@ -200,7 +196,7 @@
     - name: Delete ALL remaining resources in Knative namespaces
       ansible.builtin.shell: |
         set -e
-        for NS in knative-serving knative-eventing kourier-system; do
+        for NS in knative-serving knative-eventing; do
           if {{ kubectl_bin }} get namespace $NS 2>/dev/null; then
             echo "Force deleting all resources in $NS..."
             {{ kubectl_bin }} delete all,cm,secret,sa,role,rolebinding,pdb,hpa,lease --all -n $NS --force --grace-period=0 --ignore-not-found=true || true
@@ -279,15 +275,6 @@
             echo "✅ Namespace $NS has been removed"
           fi
         done
-        echo "Checking for any remaining Kourier components..."
-        KOURIER_SVC=$({{ kubectl_bin }} get svc -A 2>/dev/null | grep -i kourier || true)
-        if [ -n "$KOURIER_SVC" ]; then
-          echo "ERROR: Some Kourier services still exist:"
-          echo "$KOURIER_SVC"
-          FAILED=1
-        else
-          echo "✅ All Kourier services have been removed"
-        fi
         if [ $FAILED -eq 1 ]; then
           echo ""
           echo "=== ROLLBACK FAILED ==="

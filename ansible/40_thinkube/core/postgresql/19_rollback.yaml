@@ -22,7 +22,6 @@
   vars:
     postgres_release_name: "postgresql-official"
     postgres_tls_secret_name: "{{ postgres_namespace }}-tls-secret"
-    postgres_data_volume_name: "postgres-data"
     postgres_tcp_port: 5432
 
   pre_tasks:
@@ -67,15 +66,8 @@
       changed_when: delete_secret.rc == 0
 
     ###########################################################################
-    # Task 2) REMOVE PersistentVolumeClaims (both explicit PVC and StatefulSet PVC)
+    # Task 2) REMOVE the PersistentVolumeClaim of the StatefulSet
     ###########################################################################
-    - name: Delete explicit PostgreSQL PVC (postgres-data) if it exists
-      ansible.builtin.shell: |
-        {{ kubectl_bin }} delete pvc {{ postgres_data_volume_name }} -n {{ postgres_namespace }} --ignore-not-found
-      become: true
-      register: delete_pvc
-      changed_when: "'deleted' in delete_pvc.stdout"
-
     - name: Delete StatefulSet-generated PostgreSQL PVC (data-postgresql-official-0) if it exists
       ansible.builtin.shell: |
         {{ kubectl_bin }} delete pvc data-{{ postgres_release_name }}-0 -n {{ postgres_namespace }} --ignore-not-found
@@ -85,12 +77,12 @@
 
     - name: Wait for PostgreSQL PVCs to be fully deleted
       ansible.builtin.shell: |
-        while {{ kubectl_bin }} get pvc -n {{ postgres_namespace }} 2>/dev/null | grep -qE 'postgres-data|data-postgresql-official'; do
+        while {{ kubectl_bin }} get pvc -n {{ postgres_namespace }} 2>/dev/null | grep -q 'data-{{ postgres_release_name }}-0'; do
           sleep 2
         done
         echo "PVCs cleaned up"
       changed_when: false
-      when: delete_pvc.changed or delete_sts_pvc.changed
+      when: delete_sts_pvc.changed
 
     ###########################################################################
     # Task 4) OPTIONALLY Remove PostgreSQL namespace
@@ -125,6 +117,5 @@
           - StatefulSet deletion: {{ 'Performed' if delete_statefulset is defined and delete_statefulset.changed else 'Not needed' }}
           - Service deletion: {{ 'Performed' if delete_service is defined and delete_service.changed else 'Not needed' }}
           - TLS Secret deletion: {{ 'Performed' if delete_secret is defined and delete_secret.changed else 'Not needed' }}
-          - Explicit PVC (postgres-data) deletion: {{ 'Performed' if delete_pvc is defined and delete_pvc.changed else 'Not needed' }}
           - StatefulSet PVC (data-postgresql-official-0) deletion: {{ 'Performed' if delete_sts_pvc is defined and delete_sts_pvc.changed else 'Not needed' }}
           - Namespace deletion: {{ 'Performed' if delete_namespace is defined and delete_namespace.changed else 'Skipped - namespace preserved' }}

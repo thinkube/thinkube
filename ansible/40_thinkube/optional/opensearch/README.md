@@ -107,7 +107,7 @@ The deployment includes comprehensive security configuration:
 3. **Keycloak Integration**:
    - Client ID: `opensearch`
    - Scope: `opensearch-authorization`
-   - Roles: `opensearch_admin`, `opensearch_editor`, `opensearch_viewer`
+   - Role: `opensearch_admin`
 
 ## Accessing OpenSearch
 
