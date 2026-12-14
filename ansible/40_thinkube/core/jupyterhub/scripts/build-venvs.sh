@@ -10,7 +10,8 @@
 # TWO venvs are built:
 # - fine-tuning: Base ML packages + fine-tuning specific (bitsandbytes, peft,
 #   trl) + Meep², the training library Forge runs
-# - agent-dev: Base ML packages + agent frameworks (langchain, langgraph, etc.)
+# - agent-dev: Base ML packages + the OpenAI Agents SDK, OpenTelemetry, faiss
+#   and tiktoken
 #
 # ---------------------------------------------------------------------------
 # PyTorch and vLLM come from the base image. Never from a venv.
@@ -302,16 +303,12 @@ echo ">>> Verifying vLLM's dependency tree inside fine-tuning"
 package_venv "fine-tuning"
 
 # ============================================
-# Build agent-dev venv (base + agent frameworks)
+# Build agent-dev venv (base + agent-dev packages)
 # ============================================
 create_venv_with_base "agent-dev"
 
 echo "Installing agent development packages..."
 "$BUILD_DIR/agent-dev/bin/pip" install "${AGENT_PACKAGES[@]}"
-
-# Install openlit without deps to avoid langchain downgrade
-echo "Installing openlit..."
-"$BUILD_DIR/agent-dev/bin/pip" install openlit --no-deps
 
 verify_torch_inheritance "agent-dev"
 echo ">>> Verifying vLLM's dependency tree inside agent-dev"
