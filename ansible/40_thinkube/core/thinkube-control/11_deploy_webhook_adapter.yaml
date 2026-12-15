@@ -654,16 +654,11 @@
           - "Using admin password: {{ admin_password | length }} characters"
           - "Harbor URL: https://{{ harbor_registry }}/api/v2.0/projects/{{ harbor_project }}/webhook/policies"
 
-    - name: Configure Harbor webhook for thinkube project
-      when: not (skip_webhook_config | default(false))
-      ansible.builtin.uri:
-        url: "https://{{ harbor_registry }}/api/v2.0/projects/{{ harbor_project }}/webhook/policies"
-        method: POST
-        headers:
-          Authorization: "Basic {{ ('admin:' + admin_password) | b64encode }}"
-          Content-Type: "application/json"
-        body_format: json
-        body:
+    # One policy, created or brought to the settings below: a policy made by an
+    # earlier deploy (Harbor answers 409 to its name) is updated in place.
+    - name: Set the Harbor webhook policy
+      ansible.builtin.set_fact:
+        webhook_policy:
           name: "ArgoCD Git Updater"
           description: "Update Git repository on image push"
           enabled: true
@@ -673,16 +668,46 @@
               skip_cert_verify: false
           event_types:
             - "PUSH_ARTIFACT"
+
+    - name: Configure Harbor webhook for thinkube project
+      when: not (skip_webhook_config | default(false))
+      ansible.builtin.uri:
+        url: "https://{{ harbor_registry }}/api/v2.0/projects/{{ harbor_project }}/webhook/policies"
+        method: POST
+        headers:
+          Authorization: "Basic {{ ('admin:' + admin_password) | b64encode }}"
+          Content-Type: "application/json"
+        body_format: json
+        body: "{{ webhook_policy }}"
       register: webhook_create
       failed_when: webhook_create.status not in [201, 409]
       changed_when: webhook_create.status == 201
 
-    - name: Check if webhook already exists
-      ansible.builtin.debug:
-        msg: "Harbor webhook already configured"
-      when: 
+    - name: List the Harbor webhook policies of the project
+      when:
         - not (skip_webhook_config | default(false))
         - webhook_create.status == 409
+      ansible.builtin.uri:
+        url: "https://{{ harbor_registry }}/api/v2.0/projects/{{ harbor_project }}/webhook/policies"
+        method: GET
+        headers:
+          Authorization: "Basic {{ ('admin:' + admin_password) | b64encode }}"
+      register: webhook_policies
+
+    - name: Update the existing Harbor webhook policy
+      when:
+        - not (skip_webhook_config | default(false))
+        - webhook_create.status == 409
+      ansible.builtin.uri:
+        url: "https://{{ harbor_registry }}/api/v2.0/projects/{{ harbor_project }}/webhook/policies/{{ (webhook_policies.json | selectattr('name', 'equalto', webhook_policy.name) | first).id }}"
+        method: PUT
+        headers:
+          Authorization: "Basic {{ ('admin:' + admin_password) | b64encode }}"
+          Content-Type: "application/json"
+        body_format: json
+        body: "{{ webhook_policy }}"
+      register: webhook_update
+      changed_when: true
 
     - name: Verify webhook secret consistency
       ansible.builtin.debug:
