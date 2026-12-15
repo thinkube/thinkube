@@ -128,6 +128,9 @@ hub:
       # the hold's id as a label, with which the Scheduler ends a hold whose
       # pod is gone; the Hub ends the hold when the server stops.
       SCHEDULER_URL = 'http://scheduler-backend.thinkube-control.svc.cluster.local:8000/internal/scheduler'
+      # The GPU memory limit of a server on part of a GPU: its volume and init container, and its env
+      GPU_LIMIT = 'gpu-limit'
+      GPU_LIMIT_ENV = ('LD_PRELOAD', 'CUDA_DEVICE_MEMORY_LIMIT', 'CUDA_DEVICE_MEMORY_SHARED_CACHE')
       HOLD_OWNER = 'jupyterhub'
       HOLD_LABEL = 'scheduler.thinkube.io/hold'
       GPU_RUNTIME_CLASS = 'nvidia-legacy'
@@ -531,8 +534,14 @@ hub:
               # server started again without a GPU has none.
               gpu_count = int(user_options.get('gpus', defaults['gpu']))
               pod_config = {k: v for k, v in (spawner.extra_pod_config or {}).items() if k != 'runtimeClassName'}
-              environment = {k: v for k, v in (spawner.environment or {}).items() if k != 'NVIDIA_VISIBLE_DEVICES'}
+              environment = {k: v for k, v in (spawner.environment or {}).items()
+                             if k != 'NVIDIA_VISIBLE_DEVICES' and k not in GPU_LIMIT_ENV}
               labels = {k: v for k, v in (spawner.extra_labels or {}).items() if k != HOLD_LABEL}
+              def _name(item):
+                  return item.get('name') if isinstance(item, dict) else item.name
+              volumes = [v for v in (spawner.volumes or []) if _name(v) != GPU_LIMIT]
+              volume_mounts = [m for m in (spawner.volume_mounts or []) if _name(m) != GPU_LIMIT]
+              init_containers = [c for c in (spawner.init_containers or []) if _name(c) != GPU_LIMIT]
               if gpu_count:
                   if not node:
                       raise RuntimeError("a notebook server with a GPU names its node")
@@ -551,9 +560,24 @@ hub:
                   environment['NVIDIA_VISIBLE_DEVICES'] = ','.join(gpu_ids)
                   labels[HOLD_LABEL] = hold_id
                   logger.info(f"Hold {hold_id} of the Scheduler gave the GPUs {gpu_ids} of {node}")
+                  # A server on part of a GPU keeps to the memory its hold was given: an init container copies
+                  # the limit's library into a volume the server loads it from (the Scheduler's gpu_limit.py)
+                  limit = (await scheduler_call('GET', f"/jobs/{hold_id}/gpu-limit"))['limit']
+                  if limit:
+                      volumes.append({'name': GPU_LIMIT, 'emptyDir': {}})
+                      mount = {'name': GPU_LIMIT, 'mountPath': limit['mount_path']}
+                      volume_mounts.append(mount)
+                      init_containers.append({'name': GPU_LIMIT, 'image': limit['image'], 'command': limit['command'],
+                                              'volumeMounts': [mount],
+                                              'resources': {'limits': {'cpu': '100m', 'memory': '64Mi'}}})
+                      environment.update(limit['env'])
+                      logger.info(f"The server keeps to {limit['env']['CUDA_DEVICE_MEMORY_LIMIT']} of GPU memory")
               spawner.extra_pod_config = pod_config
               spawner.environment = environment
               spawner.extra_labels = labels
+              spawner.volumes = volumes
+              spawner.volume_mounts = volume_mounts
+              spawner.init_containers = init_containers
 
               # Every server mounts the node's own disk, kept across sessions,
               # at /home/thinkube/training: a training's checkpoints and any
