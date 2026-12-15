@@ -62,6 +62,7 @@ Builds custom base images with pre-installed dependencies for faster application
 - `text-embeddings-base:latest` - Text Embeddings Inference base image
 - `mlflow-custom:latest` - MLflow with OIDC auth, PostgreSQL, S3 support
 - `model-mirror:latest` - HuggingFace to MLflow mirroring tool
+- `gpu-limit:hami-f698bbe` - HAMi-core's CUDA memory limit and the tool that changes it in a running pod, copied by the init container of each pod on part of a GPU
 
 **Storage**:
 - `valkey:8.1.0` - Valkey 8.1.0 Alpine (Redis OSS alternative)

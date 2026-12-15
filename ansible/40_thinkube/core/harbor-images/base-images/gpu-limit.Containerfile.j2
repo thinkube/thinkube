@@ -1,0 +1,26 @@
+# Copyright Alejandro Martínez Corriá and the Thinkube contributors
+# SPDX-License-Identifier: Apache-2.0
+
+# GPU memory limit image
+# Purpose: HAMi-core's CUDA memory limit (github.com/Project-HAMi/HAMi-core, at a pinned commit) and the tool
+#          that changes the limit of a running pod (files/gpu_limit_set.c)
+# Used by: the init container of each pod on part of a GPU, which copies /opt/hami into a folder the pod's
+#          containers share (Scheduler jobs, gateway model pods, apps, notebook servers). It is in library, which
+#          every namespace can pull from.
+
+FROM {{ harbor_registry }}/library/cuda:13.0.0-devel-ubuntu24.04 AS build
+ARG HAMI_CORE_COMMIT=f698bbeedb0687d02e14e7363f4d97c5741fc1b4
+RUN apt-get update && apt-get install -y --no-install-recommends git cmake make ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone https://github.com/Project-HAMi/HAMi-core.git /hami \
+    && cd /hami && git checkout ${HAMI_CORE_COMMIT} \
+    && mkdir build && cd build && cmake .. -DCMAKE_BUILD_TYPE=Release && make -j8 \
+    && test -f /hami/build/libvgpu.so
+# Static, so that it runs in any pod's image
+COPY files/gpu_limit_set.c /hami/thinkube/gpu_limit_set.c
+RUN gcc -O2 -static -I/usr/local/cuda/include -I/hami/src -I/hami/build/config \
+        -o /hami/build/gpu-limit-set /hami/thinkube/gpu_limit_set.c -lpthread \
+    && test -x /hami/build/gpu-limit-set
+
+FROM {{ harbor_registry }}/library/busybox:latest
+COPY --from=build /hami/build/libvgpu.so /hami/build/gpu-limit-set /opt/hami/
