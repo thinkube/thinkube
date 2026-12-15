@@ -3,16 +3,28 @@
 # Copyright Alejandro Martínez Corriá and the Thinkube contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Clone the Thinkube development repositories into ~/thinkube-platform.
+# Clone the Thinkube development repositories into a workspace folder.
 # Run from the code-server terminal.
 #
 # Usage:
-#   tk_clone_dev
+#   tk_clone_dev                 # the organization thinkube into ~/thinkube-platform
+#   tk_clone_dev --no-addon      # the same, without installing the add-on below
 #
-# The list is the entries of thinkube-metadata's repositories.json with
-# clone_for_development: true. Each goes to ~/thinkube-platform/<category>/<name>.
-# A repository that is already there is left as it is, so local work is never
-# touched. THINKUBE_BRANCH selects the branch to clone (default: main).
+# Settings:
+#   THINKUBE_ORG           the GitHub organization whose thinkube-metadata gives
+#                          the list (default: thinkube)
+#   THINKUBE_PLATFORM_DIR  the workspace folder (default: ~/thinkube-platform)
+#   THINKUBE_BRANCH        the branch to clone (default: main)
+#
+# The list is the entries of repositories.json in $THINKUBE_ORG/thinkube-metadata
+# with clone_for_development: true, read through a clone over SSH, so a private
+# organization works. Each is cloned from its full_name as that file gives it,
+# so an organization's metadata decides which repositories come from elsewhere.
+# Each goes to <workspace>/<category>/<name>. A repository that is already there
+# is left as it is, so local work is never touched.
+#
+# A second workspace for another organization:
+#   THINKUBE_ORG=<org> THINKUBE_PLATFORM_DIR=~/thinkube-platform-next tk_clone_dev --no-addon
 #
 # It also installs the developer add-on to the agents' instructions:
 # ~/.claude/THINKUBE-DEVELOPER.md, imported by ~/.claude/CLAUDE.md: a link to
@@ -29,7 +41,8 @@
 
 set -e
 
-PLATFORM_DIR="/home/thinkube/thinkube-platform"
+PLATFORM_DIR="${THINKUBE_PLATFORM_DIR:-/home/thinkube/thinkube-platform}"
+ORG="${THINKUBE_ORG:-thinkube}"
 ADDON_DIR="$PLATFORM_DIR/core/thinkube/ansible/roles/agent_clients/files/developer"
 ADDON_NAME="THINKUBE-DEVELOPER.md"
 ADDON_SRC="$ADDON_DIR/$ADDON_NAME"
@@ -70,8 +83,17 @@ if [ "${1:-}" = "--remove-addon" ]; then
   echo "Developer add-on and its permissions removed from $CLAUDE_DIR"
   exit 0
 fi
+INSTALL_ADDON=yes
+if [ "${1:-}" = "--no-addon" ]; then
+  INSTALL_ADDON=no
+elif [ -n "${1:-}" ]; then
+  echo "ERROR: unknown argument $1. Arguments: --no-addon, --remove-addon"
+  exit 1
+fi
+
 BRANCH="${THINKUBE_BRANCH:-main}"
-METADATA_URL="https://raw.githubusercontent.com/thinkube/thinkube-metadata/${BRANCH}/repositories.json"
+METADATA_REPO="git@github.com:$ORG/thinkube-metadata.git"
+METADATA_URL="$METADATA_REPO (branch $BRANCH), repositories.json"
 SSH_KEY="/home/thinkube/.ssh/github_ed25519"
 
 if [ ! -f "$SSH_KEY" ]; then
@@ -80,10 +102,13 @@ if [ ! -f "$SSH_KEY" ]; then
 fi
 export GIT_SSH_COMMAND="ssh -i $SSH_KEY -o StrictHostKeyChecking=no"
 
-if ! METADATA="$(curl -fsSL "$METADATA_URL")"; then
-  echo "ERROR: Could not fetch $METADATA_URL"
+METADATA_TMP="$(mktemp -d)"
+trap 'rm -rf "$METADATA_TMP"' EXIT
+if ! git clone --quiet --depth 1 -b "$BRANCH" "$METADATA_REPO" "$METADATA_TMP/thinkube-metadata"; then
+  echo "ERROR: Could not clone $METADATA_REPO at branch $BRANCH"
   exit 1
 fi
+METADATA="$(cat "$METADATA_TMP/thinkube-metadata/repositories.json")"
 
 UNCATEGORISED="$(echo "$METADATA" | jq -r '.repositories[] | select(.clone_for_development == true and ((.category // "") == "")) | .name')"
 if [ -n "$UNCATEGORISED" ]; then
@@ -109,6 +134,11 @@ while read -r category name full_name; do
 done <<< "$REPOS"
 
 echo "Development repositories are in $PLATFORM_DIR"
+
+if [ "$INSTALL_ADDON" = "no" ]; then
+  echo "Developer add-on not installed (--no-addon)"
+  exit 0
+fi
 
 # The add-on comes from the thinkube checkout just cloned (or already present).
 if [ ! -f "$ADDON_SRC" ]; then
