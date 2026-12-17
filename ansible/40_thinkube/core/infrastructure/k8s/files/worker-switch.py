@@ -16,12 +16,20 @@
       pod, and no matching pod may be pinned, unfit, unmanaged or evicted; the result's must_stay
       lists the pods that pass, those that fail, and the expressions that match no pod. JuiceFS mount
       pods on <node> are left out: they leave with the pods that use them.
-  worker-switch.py <kubectl> replace <namespace> <pod> <node>
-      Deletes one pod of a ReplicaSet or StatefulSet and waits until its controller has all its
-      replicas Ready on nodes other than <node>. Exits 1 with the reason on a timeout.
+  worker-switch.py <kubectl> replace <namespace> <pod> <node> <wait>
+      Deletes one pod of a ReplicaSet or StatefulSet. With <wait> true, waits until its controller has
+      all its replicas Ready on nodes other than <node>, and exits 1 with the reason on a timeout. With
+      false (a pod the check found will stay Pending), returns once the pod is deleted.
+  worker-switch.py <kubectl> move-back <node> <owners.json> <must-stay.json>
+      After an uncordon. Evicts, one at a time and through the eviction API, the pods of the
+      controllers listed in <owners.json> (namespace/kind/name, as check gives them in owners) that
+      run on another node and can run on <node>, so the scheduler can place them on <node> again.
+      A pod that matches <must-stay.json> stays where it is. Prints JSON with the evicted pods, the
+      evictions a PodDisruptionBudget refused, and the must-stay pods kept.
   worker-switch.py <kubectl> report <node> <pending.json>
       After an enable. Prints JSON with the pods of <pending.json> (a list of namespace/name) that
-      are still Pending or not Ready, and the pods pinned to <node> that are not Ready.
+      are still Pending or not Ready, and the pods pinned to <node> that are not Ready. Pods of
+      <pending.json> that no node of the cluster can run are listed apart, in no_node.
 
 The fit is a first-fit of each pod's requests, highest priority first as the scheduler's queue takes
 them, onto the free allocatable of the other nodes that are Ready, schedulable, and whose taints the
@@ -268,7 +276,10 @@ def check(binary, target, must_stay_file=None):
               and not is_daemon(p) and not is_mirror(p) and not is_juicefs_mount(p)]
 
     result = {"node": target, "moving": len(moving), "pinned": [], "unfit": [], "preempts": [],
-              "evicted": [], "unmanaged": [], "pdb_blocked": [], "free_after": {}}
+              "evicted": [], "unmanaged": [], "pdb_blocked": [], "free_after": {},
+              "owners": sorted({f"{p['metadata']['namespace']}/{p['metadata']['ownerReferences'][0]['kind']}/"
+                                f"{p['metadata']['ownerReferences'][0]['name']}"
+                                for p in moving if p["metadata"].get("ownerReferences")})}
 
     for pod in sorted(moving, key=lambda p: (-priority(p), -requests(p).get("cpu", 0))):
         if owner_kind(pod) is None:
@@ -293,15 +304,22 @@ def check(binary, target, must_stay_file=None):
                 result["preempts"].append(summary(pod))
                 result["evicted"].extend(summary(v) for v in victims)
 
+    # An eviction is refused when its PDB allows no more disruptions. A pod that moves and becomes
+    # Ready elsewhere gives its disruption back; a pod that stays Pending does not. So a PDB blocks
+    # every pod when it allows 0 disruptions, and otherwise the Pending pods beyond what it allows.
+    pending = {p["pod"] for key in ("pinned", "unfit") for p in result[key]}
     for pdb in pdbs:
-        if pdb["status"].get("disruptionsAllowed", 0) > 0:
-            continue
+        allowed = pdb["status"].get("disruptionsAllowed", 0)
         ns = pdb["metadata"]["namespace"]
-        for pod in moving:
-            if pod["metadata"]["namespace"] == ns and selector_matches(
-                    pdb["spec"].get("selector") or {}, pod["metadata"].get("labels") or {}):
-                result["pdb_blocked"].append({"pod": name(pod), "pdb": name(pdb),
-                                              "owner": owner_kind(pod)})
+        covered = [p for p in moving if p["metadata"]["namespace"] == ns and selector_matches(
+            pdb["spec"].get("selector") or {}, p["metadata"].get("labels") or {})]
+        if allowed == 0:
+            blocked = covered
+        else:
+            blocked = [p for p in covered if name(p) in pending][allowed:]
+        for pod in blocked:
+            result["pdb_blocked"].append({"pod": name(pod), "pdb": name(pdb), "owner": owner_kind(pod),
+                                          "stays_pending": name(pod) in pending})
 
     for node_name, room in free.items():
         result["free_after"][node_name] = {
@@ -314,7 +332,7 @@ def check(binary, target, must_stay_file=None):
     print(json.dumps(result, indent=2))
 
 
-def replace(binary, ns, pod_name, target):
+def replace(binary, ns, pod_name, target, wait):
     pod = kubectl(binary, "get", "pod", "-n", ns, pod_name, "-o", "json")
     owners = pod["metadata"].get("ownerReferences") or []
     if not owners or owners[0]["kind"] not in ("ReplicaSet", "StatefulSet"):
@@ -325,6 +343,9 @@ def replace(binary, ns, pod_name, target):
     match = ",".join(f"{k}={v}" for k, v in controller["spec"]["selector"]["matchLabels"].items())
 
     kubectl(binary, "delete", "pod", "-n", ns, pod_name, "--wait=true")
+    if wait != "true":
+        print(f"{ns}/{pod_name}: deleted; its replacement stays Pending until {target} is enabled")
+        return
     deadline = time.time() + REPLACE_TIMEOUT
     while time.time() < deadline:
         found = kubectl(binary, "get", "pods", "-n", ns, "-l", match, "-o", "json")["items"]
@@ -339,6 +360,42 @@ def replace(binary, ns, pod_name, target):
     sys.exit(f"{ns}/{pod_name}: no Ready replacement off {target} after {REPLACE_TIMEOUT}s: {states}")
 
 
+def move_back(binary, target, owners_file, must_stay_file):
+    """Evicts, one at a time, the pods of the recorded controllers that run on other nodes and can run
+    on <target>, so the scheduler can place them on it again. Must-stay pods are left where they are.
+    An eviction a PodDisruptionBudget refuses is reported and skipped."""
+    with open(owners_file) as fh:
+        owners = set(json.load(fh))
+    with open(must_stay_file) as fh:
+        patterns = json.load(fh)
+    nodes = {n["metadata"]["name"]: n for n in items(binary, "nodes")}
+    pvcs = {name(c): c["spec"].get("volumeName") for c in items(binary, "pvc")}
+    pvs = {v["metadata"]["name"]: v for v in items(binary, "pv")}
+    result = {"evicted": [], "refused": [], "kept": []}
+    for pod in items(binary, "pods"):
+        refs = pod["metadata"].get("ownerReferences") or []
+        if terminal(pod) or not refs or not pod["spec"].get("nodeName"):
+            continue
+        if f"{pod['metadata']['namespace']}/{refs[0]['kind']}/{refs[0]['name']}" not in owners:
+            continue
+        if pod["spec"]["nodeName"] == target or not can_run_on(pod, nodes[target], pvcs, pvs):
+            continue
+        if any(re.fullmatch(p, name(pod)) for p in patterns):
+            result["kept"].append(name(pod))
+            continue
+        body = json.dumps({"apiVersion": "policy/v1", "kind": "Eviction",
+                           "metadata": {"name": pod["metadata"]["name"],
+                                        "namespace": pod["metadata"]["namespace"]}})
+        path = f"/api/v1/namespaces/{pod['metadata']['namespace']}/pods/{pod['metadata']['name']}/eviction"
+        done = subprocess.run([binary, "create", "--raw", path, "-f", "-"], input=body,
+                              capture_output=True, text=True)
+        if done.returncode == 0:
+            result["evicted"].append(name(pod))
+        else:
+            result["refused"].append({"pod": name(pod), "reason": done.stderr.strip()[-200:]})
+    print(json.dumps(result, indent=2))
+
+
 def report(binary, target, pending_file):
     with open(pending_file) as fh:
         wanted = set(json.load(fh))
@@ -348,14 +405,17 @@ def report(binary, target, pending_file):
     pvs = {v["metadata"]["name"]: v for v in items(binary, "pv")}
     others = [n for k, n in nodes.items() if k != target]
 
-    result = {"node": target, "not_ready": [], "pinned_not_ready": []}
+    result = {"node": target, "not_ready": [], "pinned_not_ready": [], "no_node": []}
     for pod in pods:
         if terminal(pod) or is_daemon(pod) or is_mirror(pod) or is_juicefs_mount(pod):
             continue
         state = {"pod": name(pod), "phase": pod["status"].get("phase"),
                  "node": pod["spec"].get("nodeName"), "ready": ready(pod)}
         if name(pod) in wanted and not ready(pod):
-            result["not_ready"].append(state)
+            if any(can_run_on(pod, n, pvcs, pvs) for n in nodes.values()):
+                result["not_ready"].append(state)
+            else:
+                result["no_node"].append(state)
         if (target in nodes and can_run_on(pod, nodes[target], pvcs, pvs)
                 and not any(can_run_on(pod, n, pvcs, pvs) for n in others) and not ready(pod)):
             result["pinned_not_ready"].append(state)
@@ -368,8 +428,10 @@ def main():
     binary, mode, args = sys.argv[1], sys.argv[2], sys.argv[3:]
     if mode == "check" and len(args) in (1, 2):
         check(binary, *args)
-    elif mode == "replace" and len(args) == 3:
+    elif mode == "replace" and len(args) == 4:
         replace(binary, *args)
+    elif mode == "move-back" and len(args) == 3:
+        move_back(binary, *args)
     elif mode == "report" and len(args) == 2:
         report(binary, *args)
     else:

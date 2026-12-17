@@ -29,6 +29,8 @@ The GPU operator is a separate component. See [`../gpu_operator/`](../gpu_operat
 | `20_join_workers.yaml` | Workers. Sets up UFW, the `k8s0` interface and a local API proxy, the node-ip sync and the link watchdog, installs containerd and kubeadm, and runs `kubeadm join`. Then pins CoreDNS to the control plane and adds the workers to the SSH config used by code-server. |
 | `28_test_worker.yaml` | Checks each worker: kubelet active, kubeadm installed, `k8s0` carries `172.16.0.1`, the API answers through the local proxy, `kubelet.conf` points at `https://172.16.0.1:6443`, node Ready, node InternalIP equals `lan_ip`, Cilium running, UFW forward policy ACCEPT. Then runs a test pod on each worker and calls the in-cluster API from it. |
 | `29_rollback_workers.yaml` | Drains and deletes the workers, then wipes them. See [Rollback](#rollback). |
+| `30_disable_worker.yaml` | A test tool, run by hand with `-e node=<worker> -e studio_command=<AI Studio start script>`. Lists the pods of the worker that cannot move (pinned to it, not fitting on the other nodes, evicted by preemption, blocked by a PodDisruptionBudget) and stops unless `accept_pending=true` and `accept_pdb=true` accept them; then cordons and drains the worker and starts Thinkube AI Studio on it. The node software keeps running. Never the control plane. |
+| `31_enable_worker.yaml` | Undoes `30_disable_worker.yaml`: stops AI Studio on the worker, uncordons it, and waits until the Pending pods and the pods only that worker can run are Ready. |
 
 ## What the install sets up
 

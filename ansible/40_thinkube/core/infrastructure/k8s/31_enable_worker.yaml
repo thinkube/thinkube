@@ -1,0 +1,205 @@
+# Copyright Alejandro Martínez Corriá and the Thinkube contributors
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Enable a worker node again: Thinkube AI Studio stops on it, and the cluster uses it.
+#
+# AI Studio stops with its start script (`stop`; its data is kept), then the node is uncordoned. A
+# cordon does not move pods back, so the pods of the controllers the disable recorded (ConfigMap
+# kube-system/worker-switch-<node>) that run on other nodes are evicted one at a time, through the
+# eviction API, and the scheduler places them again, on this node when it has the room; the must-stay
+# pods (vars/worker_switch.yaml) stay where they are. That frees the room the pods it preempted need.
+# The pods that were Pending, and the pods only this node can run (files/worker-switch.py), must then be Ready;
+# the playbook waits for them and fails with the list of those that are not. It undoes
+# 30_disable_worker.yaml, and also a disable that stopped after the cordon. The control plane is never a
+# target.
+#
+# Variables:
+#   node            the worker (required)
+#   studio_command  the AI Studio start script on the node, e.g. /home/thinkube/podman-build/thinkube-desktop (required)
+#   ready_retries   checks of the pods after the uncordon, 10 s apart (default 60)
+#
+# Usage:
+#   ./scripts/tk_ansible ansible/40_thinkube/core/infrastructure/k8s/31_enable_worker.yaml \
+#     -e node=tkspark -e studio_command=/home/thinkube/podman-build/thinkube-desktop
+#
+# 🤖 [AI-assisted]
+
+- name: Check the target
+  hosts: k8s_control_plane
+  gather_facts: false
+
+  vars:
+    kubectl: "/home/{{ system_username }}/.local/bin/kubectl"
+
+  tasks:
+    - name: Check the target is a worker and not the control plane
+      ansible.builtin.assert:
+        that:
+          - node is defined
+          - studio_command is defined
+          - node in groups['k8s_workers']
+          - node not in groups['k8s_control_plane']
+        fail_msg: >-
+          Give -e node=<worker> -e studio_command=<path of the AI Studio start script on it>.
+          The node must be in k8s_workers and not in k8s_control_plane (workers: {{ groups['k8s_workers'] }}).
+      run_once: true
+
+    - name: Check the node has no control-plane role
+      ansible.builtin.command: >
+        {{ kubectl }} get node {{ node }} -o jsonpath='{.metadata.labels.node-role\.kubernetes\.io/control-plane}'
+      register: node_role
+      changed_when: false
+      failed_when: node_role.rc != 0 or node_role.stdout != ''
+      run_once: true
+
+- name: Stop Thinkube AI Studio on the node
+  hosts: "{{ node }}"
+  gather_facts: false
+
+  tasks:
+    - name: Run the AI Studio stop
+      ansible.builtin.command: "{{ studio_command }} stop"
+      args:
+        chdir: "{{ studio_command | dirname }}"
+      register: studio_stop
+      async: 1800
+      poll: 15
+
+    - name: Show the AI Studio pods
+      ansible.builtin.command: "{{ studio_command }} status"
+      args:
+        chdir: "{{ studio_command | dirname }}"
+      register: studio_status
+      changed_when: false
+
+    - name: Show the AI Studio status
+      ansible.builtin.debug:
+        msg:
+          - "{{ studio_stop.stdout_lines[-5:] }}"
+          - "{{ studio_status.stdout_lines }}"
+
+- name: Uncordon the worker
+  hosts: k8s_control_plane
+  gather_facts: false
+  vars_files:
+    - vars/worker_switch.yaml
+
+  vars:
+    kubectl: "/home/{{ system_username }}/.local/bin/kubectl"
+    ready_retries: 60
+
+  tasks:
+    - name: List the Pending pods of the cluster
+      ansible.builtin.command: >
+        {{ kubectl }} get pods -A --field-selector status.phase=Pending
+        -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}'
+      register: pending
+      changed_when: false
+      run_once: true
+
+    - name: Write the Pending pods for the check
+      ansible.builtin.copy:
+        content: "{{ pending.stdout_lines | to_json }}"
+        dest: "/tmp/worker-switch-pending-{{ node }}.json"
+        mode: "0600"
+      run_once: true
+
+    - name: Uncordon the node
+      ansible.builtin.command: "{{ kubectl }} uncordon {{ node }}"
+      register: uncordon
+      changed_when: "'already uncordoned' not in uncordon.stdout"
+      run_once: true
+
+    - name: Read the controllers the disable moved
+      ansible.builtin.command: >
+        {{ kubectl }} get configmap {{ switch_record }} -n kube-system -o jsonpath='{.data.owners}'
+      register: record
+      changed_when: false
+      failed_when: record.rc != 0 and 'NotFound' not in record.stderr
+      run_once: true
+
+    - name: Write the controllers the disable moved
+      ansible.builtin.copy:
+        content: "{{ record.stdout }}"
+        dest: "/tmp/worker-switch-owners-{{ node }}.json"
+        mode: "0600"
+      when: record.rc == 0
+      run_once: true
+
+    - name: Write the must-stay set
+      ansible.builtin.copy:
+        content: "{{ must_stay | to_json }}"
+        dest: "/tmp/worker-switch-must-stay-{{ node }}.json"
+        mode: "0600"
+      run_once: true
+
+    - name: Move the pods the disable moved back to the node
+      ansible.builtin.script: >-
+        files/worker-switch.py {{ kubectl }} move-back {{ node }}
+        /tmp/worker-switch-owners-{{ node }}.json /tmp/worker-switch-must-stay-{{ node }}.json
+      args:
+        executable: /usr/bin/python3
+      register: move_back_raw
+      when: record.rc == 0
+      run_once: true
+
+    - name: Show the move back
+      ansible.builtin.debug:
+        msg: >-
+          {{ (move_back_raw.stdout | from_json) if record.rc == 0
+             else 'No record of a disable of ' ~ node ~ ' (ConfigMap kube-system/' ~ switch_record ~ '): no pods are moved back.' }}
+      run_once: true
+
+    - name: Wait until the Pending pods and the pods pinned to the node are Ready
+      ansible.builtin.script: >-
+        files/worker-switch.py {{ kubectl }} report {{ node }} /tmp/worker-switch-pending-{{ node }}.json
+      args:
+        executable: /usr/bin/python3
+      register: report_raw
+      changed_when: false
+      until: >-
+        (report_raw.stdout | from_json).not_ready | length == 0
+        and (report_raw.stdout | from_json).pinned_not_ready | length == 0
+      retries: "{{ ready_retries }}"
+      delay: 10
+      failed_when: false
+      run_once: true
+
+    - name: Read the check
+      ansible.builtin.set_fact:
+        report: "{{ report_raw.stdout | from_json }}"
+      run_once: true
+
+    - name: Remove the files of the check
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/worker-switch-pending-{{ node }}.json"
+        - "/tmp/worker-switch-owners-{{ node }}.json"
+        - "/tmp/worker-switch-must-stay-{{ node }}.json"
+      run_once: true
+
+    - name: Show the result
+      ansible.builtin.debug:
+        msg:
+          - "Pending before the uncordon: {{ pending.stdout_lines }}"
+          - "Not Ready yet: {{ report.not_ready }}"
+          - "Pinned to {{ node }} and not Ready: {{ report.pinned_not_ready }}"
+          - "Pending, and no node of the cluster can run them (not waited for): {{ report.no_node }}"
+      run_once: true
+
+    - name: Fail when pods did not come back
+      ansible.builtin.fail:
+        msg: >-
+          {{ node }} is uncordoned, but these pods are not Ready after {{ ready_retries | int * 10 }} s:
+          {{ (report.not_ready + report.pinned_not_ready) | map(attribute='pod') | unique | list }}.
+          Look at their events with kubectl describe pod.
+      when: (report.not_ready + report.pinned_not_ready) | length > 0
+      run_once: true
+
+    - name: Remove the record of the disable
+      ansible.builtin.command: "{{ kubectl }} delete configmap {{ switch_record }} -n kube-system --ignore-not-found"
+      changed_when: true
+      run_once: true

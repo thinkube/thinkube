@@ -1,0 +1,245 @@
+# Copyright Alejandro Martínez Corriá and the Thinkube contributors
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Disable a worker node: the cluster stops using it, and Thinkube AI Studio starts on it.
+#
+# The node is cordoned and drained; its node software keeps running, so it stays Ready and a member of
+# the cluster, and only the DaemonSet pods stay on it. Then AI Studio starts with its start script.
+# 31_enable_worker.yaml undoes it. The control plane is never a target.
+#
+# Before the cordon, files/worker-switch.py lists the pods of the node that cannot move:
+#   - pods with no controller: the drain would refuse them. The playbook always stops.
+#   - pinned: no other node can run them (node selector, node affinity, a local volume).
+#   - unfit: the free requests of the other nodes are not enough for them.
+#   - preempts: as unfit, but of a higher priority, so the scheduler evicts lower-priority pods of
+#     another node to make room (listed as evicted).
+#     Pinned, unfit and evicted pods stay Pending until the node is enabled. The playbook stops unless
+#     accept_pending=true.
+#   - pdb_blocked: a PodDisruptionBudget allows 0 disruptions, so the drain's eviction is refused.
+#     A PDB that allows some disruptions blocks the pods beyond that number that would stay Pending.
+#     The playbook stops unless accept_pdb=true. Then it deletes those pods one at a time and waits
+#     until their controller has all its replicas Ready on other nodes; the pod's service is missing
+#     for those seconds. A pod the check found will stay Pending is deleted without that wait.
+# vars/worker_switch.yaml: must_stay lists, as regular expressions on namespace/name, the pods that keep the cluster usable while
+# the node is out: the path to the IDE (code-server, the Envoy Gateway, Keycloak for its login, CoreDNS and
+# the DNS server, the JuiceFS mounts of code-server) and Tailscale (the operator and its proxies). If any
+# of them would be pinned, unfit, without a controller or evicted by preemption, or if an expression
+# matches no running pod, the playbook stops whatever accept_pending says.
+#
+# The drain never uses --force or --disable-eviction. When it fails, it prints the reason and stops;
+# the node stays cordoned until 31_enable_worker.yaml runs.
+#
+# Variables:
+#   node            the worker (required)
+#   studio_command  the AI Studio start script on the node, e.g. /home/thinkube/podman-build/thinkube-desktop (required)
+#   accept_pending  true: go on when pods stay Pending (default false)
+#   accept_pdb      true: delete the pods a PDB blocks, one at a time (default false)
+#
+# Usage:
+#   ./scripts/tk_ansible ansible/40_thinkube/core/infrastructure/k8s/30_disable_worker.yaml \
+#     -e node=tkspark -e studio_command=/home/thinkube/podman-build/thinkube-desktop
+#
+# 🤖 [AI-assisted]
+
+- name: Drain the worker
+  hosts: k8s_control_plane
+  gather_facts: false
+  vars_files:
+    - vars/worker_switch.yaml
+
+  vars:
+    kubectl: "/home/{{ system_username }}/.local/bin/kubectl"
+    accept_pending: false
+    accept_pdb: false
+    drain_timeout: 600s
+
+  tasks:
+    - name: Check the target is a worker and not the control plane
+      ansible.builtin.assert:
+        that:
+          - node is defined
+          - studio_command is defined
+          - node in groups['k8s_workers']
+          - node not in groups['k8s_control_plane']
+        fail_msg: >-
+          Give -e node=<worker> -e studio_command=<path of the AI Studio start script on it>.
+          The node must be in k8s_workers and not in k8s_control_plane (workers: {{ groups['k8s_workers'] }}).
+      run_once: true
+
+    - name: Check the node has no control-plane role
+      ansible.builtin.command: >
+        {{ kubectl }} get node {{ node }} -o jsonpath='{.metadata.labels.node-role\.kubernetes\.io/control-plane}{"|"}{.spec.unschedulable}'
+      register: node_state
+      changed_when: false
+      failed_when: node_state.rc != 0 or node_state.stdout.split('|')[0] != ''
+      run_once: true
+
+    - name: Write the must-stay set for the check
+      ansible.builtin.copy:
+        content: "{{ must_stay | to_json }}"
+        dest: "/tmp/worker-switch-must-stay-{{ node }}.json"
+        mode: "0600"
+      run_once: true
+
+    - name: List the pods that cannot move
+      ansible.builtin.script: >-
+        files/worker-switch.py {{ kubectl }} check {{ node }} /tmp/worker-switch-must-stay-{{ node }}.json
+      args:
+        executable: /usr/bin/python3
+      register: check_raw
+      changed_when: false
+      run_once: true
+
+    - name: Read the check
+      ansible.builtin.set_fact:
+        check: "{{ check_raw.stdout | from_json }}"
+      run_once: true
+
+    - name: Show the check
+      ansible.builtin.debug:
+        msg:
+          - "Pods the drain moves: {{ check.moving }}"
+          - "No controller (always stops): {{ check.unmanaged }}"
+          - "Pinned to {{ node }} (stay Pending): {{ check.pinned }}"
+          - "Do not fit on the other nodes (stay Pending): {{ check.unfit }}"
+          - "Fit by preempting lower-priority pods: {{ check.preempts }}"
+          - "Evicted from the other nodes by that preemption (stay Pending): {{ check.evicted }}"
+          - "Blocked by a PodDisruptionBudget: {{ check.pdb_blocked }}"
+          - "Free requests on the other nodes after the move: {{ check.free_after }}"
+          - "Must stay, placed: {{ check.must_stay.placed }}"
+          - "Must stay, not placed: {{ check.must_stay.failed }}"
+          - "Must stay, no running pod: {{ check.must_stay.missing }}"
+      run_once: true
+
+    - name: Stop when a pod that must stay is not placed
+      ansible.builtin.fail:
+        msg: >-
+          The cluster would lose part of the path to the IDE or to Tailscale while {{ node }} is out.
+          Not placed: {{ check.must_stay.failed }}. No running pod for: {{ check.must_stay.missing }}.
+          This stop does not depend on accept_pending.
+      when: check.must_stay.failed | length > 0 or check.must_stay.missing | length > 0
+      run_once: true
+
+    - name: Stop on pods without a controller
+      ansible.builtin.fail:
+        msg: >-
+          These pods on {{ node }} have no controller, so a drain refuses them and nothing would start
+          them again: {{ check.unmanaged | map(attribute='pod') | list }}. Move or delete them, then run again.
+      when: check.unmanaged | length > 0
+      run_once: true
+
+    - name: Stop on pods that would stay Pending
+      ansible.builtin.fail:
+        msg: >-
+          {{ (check.pinned + check.unfit + check.evicted) | length }} pods would stay Pending while {{ node }} is disabled:
+          pinned {{ check.pinned | map(attribute='pod') | list }},
+          not fitting {{ check.unfit | map(attribute='pod') | list }},
+          evicted from other nodes by preemption {{ check.evicted | map(attribute='pod') | list }}.
+          They start again when the node is enabled. Run with -e accept_pending=true to go on.
+      when: (check.pinned + check.unfit + check.evicted) | length > 0 and not (accept_pending | bool)
+      run_once: true
+
+    - name: Stop on pods a PDB blocks
+      ansible.builtin.fail:
+        msg: >-
+          A PodDisruptionBudget refuses the eviction of these pods:
+          {{ check.pdb_blocked }}. Run with -e accept_pdb=true to delete them one at a time and wait for
+          their replacement on another node.
+      when: check.pdb_blocked | length > 0 and not (accept_pdb | bool)
+      run_once: true
+
+    - name: Record the controllers whose pods the drain moves, for the enable
+      ansible.builtin.shell: |
+        {{ kubectl }} create configmap {{ switch_record }} -n kube-system \
+          --from-literal=owners='{{ check.owners | to_json }}' --dry-run=client -o yaml \
+          | {{ kubectl }} apply -f -
+      changed_when: true
+      run_once: true
+
+    - name: Cordon the node
+      ansible.builtin.command: "{{ kubectl }} cordon {{ node }}"
+      register: cordon
+      changed_when: "'already cordoned' not in cordon.stdout"
+      run_once: true
+
+    - name: Delete the pods a PDB blocks, one at a time, and wait for their replacement
+      ansible.builtin.script: >-
+        files/worker-switch.py {{ kubectl }} replace
+        {{ item.pod.split('/')[0] }} {{ item.pod.split('/')[1] }} {{ node }}
+        {{ 'false' if item.stays_pending else 'true' }}
+      args:
+        executable: /usr/bin/python3
+      loop: "{{ check.pdb_blocked }}"
+      loop_control:
+        label: "{{ item.pod }} ({{ item.pdb }})"
+      when: accept_pdb | bool
+      run_once: true
+
+    - name: Drain the node
+      ansible.builtin.command: >
+        {{ kubectl }} drain {{ node }}
+        --ignore-daemonsets --delete-emptydir-data
+        --pod-selector=app.kubernetes.io/name!=juicefs-mount
+        --timeout={{ drain_timeout }}
+      register: drain
+      failed_when: false
+      changed_when: drain.rc == 0
+      run_once: true
+
+    - name: Stop when the drain failed
+      ansible.builtin.fail:
+        msg:
+          - "The drain of {{ node }} failed (exit {{ drain.rc }}). The node stays cordoned; 31_enable_worker.yaml undoes it."
+          - "{{ drain.stderr_lines | select('search', 'error|Cannot|cannot|violate|timed out') | list }}"
+      when: drain.rc != 0
+      run_once: true
+
+    - name: List the pods left on the node
+      ansible.builtin.command: >
+        {{ kubectl }} get pods -A --field-selector spec.nodeName={{ node }}
+        -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name} {.metadata.ownerReferences[0].kind}{"\n"}{end}'
+      register: left
+      changed_when: false
+      run_once: true
+
+    - name: List the Pending pods of the cluster
+      ansible.builtin.command: >
+        {{ kubectl }} get pods -A --field-selector status.phase=Pending
+        -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}'
+      register: pending
+      changed_when: false
+      run_once: true
+
+    - name: Show the result of the drain
+      ansible.builtin.debug:
+        msg:
+          - "Left on {{ node }} (DaemonSets and JuiceFS mounts): {{ left.stdout_lines }}"
+          - "Pending in the cluster: {{ pending.stdout_lines }}"
+      run_once: true
+
+- name: Start Thinkube AI Studio on the node
+  hosts: "{{ node }}"
+  gather_facts: false
+
+  tasks:
+    - name: Run the AI Studio start script
+      ansible.builtin.command: "{{ studio_command }}"
+      args:
+        chdir: "{{ studio_command | dirname }}"
+      register: studio_start
+      async: 3600
+      poll: 15
+
+    - name: Show the AI Studio pods
+      ansible.builtin.command: "{{ studio_command }} status"
+      args:
+        chdir: "{{ studio_command | dirname }}"
+      register: studio_status
+      changed_when: false
+
+    - name: Show the AI Studio status
+      ansible.builtin.debug:
+        msg:
+          - "{{ studio_start.stdout_lines[-5:] }}"
+          - "{{ studio_status.stdout_lines }}"
