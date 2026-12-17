@@ -1,0 +1,67 @@
+# Copyright Alejandro Martínez Corriá and the Thinkube contributors
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# The trainer stops when no run's process runs in it: a training is paused in its Forge first, which keeps its
+# checkpoint. A node that never had the trainer role has nothing to stop.
+
+- name: Read the user's id
+  ansible.builtin.command: id -u
+  register: user_id
+  changed_when: false
+
+- name: Read whether the trainer runs
+  ansible.builtin.command: "systemctl --user is-active {{ trainer_unit }}"
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ user_id.stdout }}"
+  register: trainer_active
+  changed_when: false
+  failed_when: false
+
+- name: List the run processes in the trainer
+  ansible.builtin.command:
+    argv:
+      - podman
+      - exec
+      - "{{ trainer_unit }}"
+      - python3
+      - -c
+      - |
+        import os
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                line = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode()
+            except OSError:
+                continue
+            if "thinkube_trainer.step" in line or "-m meepsquared" in line:
+                print(line.strip())
+  register: trainer_runs
+  changed_when: false
+  when: trainer_active.stdout == "active"
+
+- name: Stop when a run's process runs in the trainer
+  ansible.builtin.fail:
+    msg: >-
+      The trainer on {{ inventory_hostname }} runs a run's process: {{ trainer_runs.stdout_lines }}.
+      Pause the run in its Forge (a training stops at its next step with a checkpoint), then run the switch again.
+  when: trainer_active.stdout == "active" and trainer_runs.stdout_lines | length > 0
+
+- name: Stop the trainer
+  ansible.builtin.systemd_service:
+    name: "{{ trainer_unit }}"
+    scope: user
+    state: stopped
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ user_id.stdout }}"
+  when: trainer_active.stdout == "active"
+
+- name: Close the trainer's port
+  community.general.ufw:
+    rule: allow
+    interface: tailscale0
+    direction: in
+    port: "{{ trainer_port | string }}"
+    proto: tcp
+    comment: "thinkube-trainer"
+    delete: true
+  become: true

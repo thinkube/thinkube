@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ---
-# Enable a worker node again: Thinkube AI Studio stops on it, and the cluster uses it.
+# Enable a worker node again: its role stops (the trainer, then Thinkube AI Studio), and the cluster uses it.
 #
-# AI Studio stops with its start script (`stop`; its data is kept), then the node is uncordoned. A
+# The trainer stops when no run's process runs in it (tasks/role_trainer_stop.yaml); AI Studio stops with its
+# start script (`stop`; its data is kept). Then the node is uncordoned. A
 # cordon does not move pods back, so the pods of the controllers the disable recorded (ConfigMap
 # kube-system/worker-switch-<node>) that run on other nodes are evicted one at a time, through the
 # eviction API, and the scheduler places them again, on this node when it has the room; the must-stay
@@ -16,12 +17,12 @@
 #
 # Variables:
 #   node            the worker (required)
-#   studio_command  the AI Studio start script on the node, e.g. /home/thinkube/podman-build/thinkube-desktop (required)
+#   studio_command  the AI Studio start script on the node, e.g. /home/thinkube/podman-build/tks (required)
 #   ready_retries   checks of the pods after the uncordon, 10 s apart (default 60)
 #
 # Usage:
 #   ./scripts/tk_ansible ansible/40_thinkube/core/infrastructure/k8s/31_enable_worker.yaml \
-#     -e node=tkspark -e studio_command=/home/thinkube/podman-build/thinkube-desktop
+#     -e node=tkspark -e studio_command=/home/thinkube/podman-build/tks
 #
 # 🤖 [AI-assisted]
 
@@ -53,31 +54,18 @@
       failed_when: node_role.rc != 0 or node_role.stdout != ''
       run_once: true
 
-- name: Stop Thinkube AI Studio on the node
+- name: Stop the node's role
   hosts: "{{ node }}"
   gather_facts: false
+  vars_files:
+    - vars/worker_switch.yaml
 
   tasks:
-    - name: Run the AI Studio stop
-      ansible.builtin.command: "{{ studio_command }} stop"
-      args:
-        chdir: "{{ studio_command | dirname }}"
-      register: studio_stop
-      async: 1800
-      poll: 15
+    - name: Stop the trainer
+      ansible.builtin.include_tasks: tasks/role_trainer_stop.yaml
 
-    - name: Show the AI Studio pods
-      ansible.builtin.command: "{{ studio_command }} status"
-      args:
-        chdir: "{{ studio_command | dirname }}"
-      register: studio_status
-      changed_when: false
-
-    - name: Show the AI Studio status
-      ansible.builtin.debug:
-        msg:
-          - "{{ studio_stop.stdout_lines[-5:] }}"
-          - "{{ studio_status.stdout_lines }}"
+    - name: Stop AI Studio
+      ansible.builtin.include_tasks: tasks/role_studio_stop.yaml
 
 - name: Uncordon the worker
   hosts: k8s_control_plane

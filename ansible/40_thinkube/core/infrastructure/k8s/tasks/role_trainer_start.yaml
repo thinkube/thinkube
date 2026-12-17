@@ -1,0 +1,163 @@
+# Copyright Alejandro Martínez Corriá and the Thinkube contributors
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# The trainer role: thinkube-trainer in a container of Meep²'s image with the node's GPU (vars/worker_switch.yaml).
+# The image is built on the node from the trainer's folder of a thinkube-next checkout on the controller
+# (trainer_source) on Meep²'s image there (meepsquared_image), and built again only when either changes. The first
+# start makes the token and shows it once; the work folder keeps only its hash. UFW lets the port in from the
+# tailnet only (tailscale0).
+
+- name: Check the trainer's inputs
+  ansible.builtin.assert:
+    that:
+      - trainer_source is defined
+      - meepsquared_image is defined
+    fail_msg: >-
+      The trainer role needs -e trainer_source=<the folder core/thinkube/trainer of a thinkube-next checkout on
+      this controller> -e meepsquared_image=<Meep²'s image on {{ inventory_hostname }}, with train --merged, such
+      as localhost/library/meepsquared:fd2dcee, which Forge's deploy on AI Studio builds>.
+
+- name: Check the trainer's folder has its Containerfile
+  ansible.builtin.stat:
+    path: "{{ trainer_source }}/Containerfile"
+  delegate_to: localhost
+  register: trainer_containerfile
+
+- name: Stop when trainer_source is not the trainer's folder
+  ansible.builtin.fail:
+    msg: "{{ trainer_source }} has no Containerfile: give the folder core/thinkube/trainer of a thinkube-next checkout."
+  when: not trainer_containerfile.stat.exists
+
+- name: Check Meep²'s image is on the node
+  ansible.builtin.command: "podman image inspect --format {{ '{{.Id}}' }} {{ meepsquared_image }}"
+  register: meepsquared_id
+  changed_when: false
+  failed_when: false
+
+- name: Stop when Meep²'s image is missing
+  ansible.builtin.fail:
+    msg: >-
+      {{ inventory_hostname }} has no image {{ meepsquared_image }}. Forge's deploy on Thinkube AI Studio builds it
+      (control/extensions/forge/machine-images.yaml), or build it from meepsquared's Containerfile.
+  when: meepsquared_id.rc != 0
+
+- name: Remove the trainer's earlier build folder
+  ansible.builtin.file:
+    path: "{{ trainer_build_dir }}"
+    state: absent
+
+- name: Make the trainer's build folder
+  ansible.builtin.file:
+    path: "{{ trainer_build_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Copy the trainer's folder to the node
+  ansible.builtin.copy:
+    src: "{{ trainer_source }}/"
+    dest: "{{ trainer_build_dir }}/"
+    mode: preserve
+
+- name: Name the image after its sources and Meep²'s image
+  ansible.builtin.shell: |
+    set -o pipefail
+    cd {{ trainer_build_dir }}
+    { find . -type f ! -path '*/__pycache__/*' ! -path './tests/*' -print0 | sort -z | xargs -0 sha256sum
+      echo {{ meepsquared_id.stdout }}; } | sha256sum | cut -c1-12
+  args:
+    executable: /bin/bash
+  register: trainer_tag_raw
+  changed_when: false
+
+- name: Keep the image's tag
+  ansible.builtin.set_fact:
+    trainer_tag: "{{ trainer_tag_raw.stdout }}"
+
+- name: Check the image is built
+  ansible.builtin.command: "podman image exists {{ trainer_image }}:{{ trainer_tag }}"
+  register: trainer_image_exists
+  changed_when: false
+  failed_when: false
+
+- name: Build the trainer's image
+  ansible.builtin.command: >-
+    podman build -t {{ trainer_image }}:{{ trainer_tag }}
+    --build-arg MEEPSQUARED_IMAGE={{ meepsquared_image }} {{ trainer_build_dir }}
+  when: trainer_image_exists.rc != 0
+  async: 1800
+  poll: 15
+
+- name: Make the trainer's work folder
+  ansible.builtin.file:
+    path: "{{ trainer_folder }}"
+    state: directory
+    mode: "0700"
+
+- name: Check whether the trainer has its token already
+  ansible.builtin.stat:
+    path: "{{ trainer_folder }}/token.sha256"
+  register: trainer_token_file
+
+- name: Read the user's id
+  ansible.builtin.command: id -u
+  register: user_id
+  changed_when: false
+
+- name: Make the folder of the user's Quadlet units
+  ansible.builtin.file:
+    path: "/home/{{ system_username }}/.config/containers/systemd"
+    state: directory
+    mode: "0755"
+
+- name: Write the trainer's Quadlet unit
+  ansible.builtin.template:
+    src: thinkube-trainer.container.j2
+    dest: "/home/{{ system_username }}/.config/containers/systemd/{{ trainer_unit }}.container"
+    mode: "0644"
+
+- name: Start the trainer
+  ansible.builtin.systemd_service:
+    name: "{{ trainer_unit }}"
+    scope: user
+    state: restarted
+    daemon_reload: true
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ user_id.stdout }}"
+
+- name: Wait until the trainer answers
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ trainer_port }}/health"
+  register: trainer_health
+  until: trainer_health.status == 200
+  retries: 30
+  delay: 2
+
+- name: Let the trainer's port in from the tailnet
+  community.general.ufw:
+    rule: allow
+    interface: tailscale0
+    direction: in
+    port: "{{ trainer_port | string }}"
+    proto: tcp
+    comment: "thinkube-trainer"
+  become: true
+
+- name: Read the node's tailnet address
+  ansible.builtin.command: tailscale ip -4
+  register: tailnet_address
+  changed_when: false
+
+- name: Read the token of the first start
+  ansible.builtin.shell: "podman logs {{ trainer_unit }} 2>&1 | grep -A1 'the token, shown once' | tail -1"
+  register: trainer_token
+  changed_when: false
+  when: not trainer_token_file.stat.exists
+
+- name: Show how a Forge adds the trainer
+  ansible.builtin.debug:
+    msg:
+      - "The trainer runs on {{ inventory_hostname }} ({{ trainer_image }}:{{ trainer_tag }})."
+      - "Its address for a Forge elsewhere: {{ tailnet_address.stdout_lines[0] }}:{{ trainer_port }}."
+      - "{{ ('Its token, shown once: ' ~ trainer_token.stdout) if not trainer_token_file.stat.exists
+            else 'Its token is the one shown at its first start; thinkube-trainer serve --new-token makes another.' }}"

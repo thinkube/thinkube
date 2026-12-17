@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ---
-# Disable a worker node: the cluster stops using it, and Thinkube AI Studio starts on it.
+# Disable a worker node: the cluster stops using it, and the node takes another role for its GPU: Thinkube
+# AI Studio (role=studio), or a trainer that a Forge elsewhere uses through the tailnet (role=trainer,
+# tasks/role_trainer_start.yaml).
 #
 # The node is cordoned and drained; its node software keeps running, so it stays Ready and a member of
-# the cluster, and only the DaemonSet pods stay on it. Then AI Studio starts with its start script.
-# 31_enable_worker.yaml undoes it. The control plane is never a target.
+# the cluster, and only the DaemonSet pods stay on it. Then the role starts. 32_switch_role.yaml moves the
+# disabled node from one role to the other; 31_enable_worker.yaml undoes it. The control plane is never a
+# target.
 #
 # Before the cordon, files/worker-switch.py lists the pods of the node that cannot move:
 #   - pods with no controller: the drain would refuse them. The playbook always stops.
@@ -32,13 +35,16 @@
 #
 # Variables:
 #   node            the worker (required)
-#   studio_command  the AI Studio start script on the node, e.g. /home/thinkube/podman-build/thinkube-desktop (required)
+#   role            studio or trainer (required)
+#   studio_command  the AI Studio start script on the node, e.g. /home/thinkube/podman-build/tks (required:
+#                   the trainer role stops AI Studio first)
+#   trainer_source, meepsquared_image   for role=trainer: see tasks/role_trainer_start.yaml
 #   accept_pending  true: go on when pods stay Pending (default false)
 #   accept_pdb      true: delete the pods a PDB blocks, one at a time (default false)
 #
 # Usage:
 #   ./scripts/tk_ansible ansible/40_thinkube/core/infrastructure/k8s/30_disable_worker.yaml \
-#     -e node=tkspark -e studio_command=/home/thinkube/podman-build/thinkube-desktop
+#     -e node=tkspark -e role=studio -e studio_command=/home/thinkube/podman-build/tks
 #
 # 🤖 [AI-assisted]
 
@@ -60,10 +66,11 @@
         that:
           - node is defined
           - studio_command is defined
+          - role is defined and role in ['studio', 'trainer']
           - node in groups['k8s_workers']
           - node not in groups['k8s_control_plane']
         fail_msg: >-
-          Give -e node=<worker> -e studio_command=<path of the AI Studio start script on it>.
+          Give -e node=<worker> -e role=<studio or trainer> -e studio_command=<path of the AI Studio start script on it>.
           The node must be in k8s_workers and not in k8s_control_plane (workers: {{ groups['k8s_workers'] }}).
       run_once: true
 
@@ -218,28 +225,30 @@
           - "Pending in the cluster: {{ pending.stdout_lines }}"
       run_once: true
 
-- name: Start Thinkube AI Studio on the node
+- name: Start the role on the node
   hosts: "{{ node }}"
   gather_facts: false
+  vars_files:
+    - vars/worker_switch.yaml
 
   tasks:
-    - name: Run the AI Studio start script
-      ansible.builtin.command: "{{ studio_command }}"
-      args:
-        chdir: "{{ studio_command | dirname }}"
-      register: studio_start
-      async: 3600
-      poll: 15
+    - name: Stop the trainer
+      ansible.builtin.include_tasks: tasks/role_trainer_stop.yaml
+      when: role == 'studio'
 
-    - name: Show the AI Studio pods
-      ansible.builtin.command: "{{ studio_command }} status"
-      args:
-        chdir: "{{ studio_command | dirname }}"
-      register: studio_status
-      changed_when: false
+    - name: Stop AI Studio
+      ansible.builtin.include_tasks: tasks/role_studio_stop.yaml
+      when: role == 'trainer'
 
-    - name: Show the AI Studio status
-      ansible.builtin.debug:
-        msg:
-          - "{{ studio_start.stdout_lines[-5:] }}"
-          - "{{ studio_status.stdout_lines }}"
+    # AI Studio may have run beside the node software, with its own work on the GPU
+    - name: Check the GPU is free
+      ansible.builtin.include_tasks: tasks/gpu_free.yaml
+      when: role == 'trainer'
+
+    - name: Start AI Studio
+      ansible.builtin.include_tasks: tasks/role_studio_start.yaml
+      when: role == 'studio'
+
+    - name: Start the trainer
+      ansible.builtin.include_tasks: tasks/role_trainer_start.yaml
+      when: role == 'trainer'
