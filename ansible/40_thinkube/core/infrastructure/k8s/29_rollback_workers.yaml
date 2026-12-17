@@ -551,10 +551,19 @@
       register: _cilium_ip_rules
       changed_when: _cilium_ip_rules.stdout | length > 0
 
+    # The mount is read from the node's live mount table: the gathered mount
+    # facts do not list it. Cilium can mount it more than once on the same
+    # path, so each mount is removed until none is left. Podman, which stays,
+    # can hold cgroup files open through this path; a lazy unmount removes
+    # the path at once and those files stay valid until Podman closes them.
     - name: Unmount Cilium's cgroup2 mount
-      ansible.builtin.command: umount /run/cilium/cgroupv2
-      when: ansible_facts.mounts | selectattr('mount', 'equalto', '/run/cilium/cgroupv2') | list | length > 0
-      changed_when: true
+      ansible.builtin.shell: |
+        while findmnt -rn /run/cilium/cgroupv2 > /dev/null; do
+          umount --lazy /run/cilium/cgroupv2
+          echo unmounted
+        done
+      register: _cilium_cgroup_umount
+      changed_when: "'unmounted' in _cilium_cgroup_umount.stdout"
 
     - name: Remove Cilium's runtime state directory
       ansible.builtin.file:
