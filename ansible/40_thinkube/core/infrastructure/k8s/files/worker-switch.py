@@ -4,7 +4,7 @@
 
 """Checks for disabling and enabling a worker node (30_disable_worker.yaml, 31_enable_worker.yaml).
 
-  worker-switch.py <kubectl> check <node>
+  worker-switch.py <kubectl> check <node> [<must-stay.json>]
       Before a drain. Prints JSON with the pods of <node> that a drain moves, sorted into:
         pinned      no other node can run them (node selector, node affinity, or a local volume)
         unfit       another node could run them, but its free requests are not enough
@@ -12,6 +12,10 @@
                     another node to make room; those pods are listed in evicted
         unmanaged   no controller: a drain would refuse them, and nothing would recreate them
         pdb_blocked a PodDisruptionBudget allows 0 disruptions, so an eviction is refused
+      <must-stay.json> is a list of regular expressions on namespace/name. Each must match a running
+      pod, and no matching pod may be pinned, unfit, unmanaged or evicted; the result's must_stay
+      lists the pods that pass, those that fail, and the expressions that match no pod. JuiceFS mount
+      pods on <node> are left out: they leave with the pods that use them.
   worker-switch.py <kubectl> replace <namespace> <pod> <node>
       Deletes one pod of a ReplicaSet or StatefulSet and waits until its controller has all its
       replicas Ready on nodes other than <node>. Exits 1 with the reason on a timeout.
@@ -25,6 +29,7 @@ pod tolerates. It counts what the scheduler counts: requests, not use.
 """
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -219,7 +224,21 @@ def summary(pod):
     }
 
 
-def check(binary, target):
+def must_stay(patterns, pods, result, target):
+    lost = {p["pod"] for key in ("pinned", "unfit", "unmanaged", "evicted") for p in result[key]}
+    placed, failed, missing = [], [], []
+    for pattern in patterns:
+        matches = [name(p) for p in pods
+                   if not terminal(p) and re.fullmatch(pattern, name(p))
+                   and not (is_juicefs_mount(p) and p["spec"].get("nodeName") == target)]
+        if not matches:
+            missing.append(pattern)
+        for pod in matches:
+            (failed if pod in lost else placed).append(pod)
+    return {"placed": sorted(set(placed)), "failed": sorted(set(failed)), "missing": missing}
+
+
+def check(binary, target, must_stay_file=None):
     nodes = items(binary, "nodes")
     pods = items(binary, "pods")
     pvcs = {name(c): c["spec"].get("volumeName") for c in items(binary, "pvc")}
@@ -289,6 +308,9 @@ def check(binary, target):
             "cpu_m": round(room.get("cpu", 0) * 1000),
             "memory_mi": round(room.get("memory", 0) / 2**20),
         }
+    if must_stay_file:
+        with open(must_stay_file) as fh:
+            result["must_stay"] = must_stay(json.load(fh), pods, result, target)
     print(json.dumps(result, indent=2))
 
 
@@ -344,7 +366,7 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     binary, mode, args = sys.argv[1], sys.argv[2], sys.argv[3:]
-    if mode == "check" and len(args) == 1:
+    if mode == "check" and len(args) in (1, 2):
         check(binary, *args)
     elif mode == "replace" and len(args) == 3:
         replace(binary, *args)

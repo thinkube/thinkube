@@ -44,6 +44,11 @@
     operator_repo_name: "tailscale"
     operator_repo_url: "https://pkgs.tailscale.com/helmcharts"
     operator_deployment: "operator"
+    operator_chart_version: "1.102.4"
+    # The operator and its proxies carry the cluster's tailnet entry points, so they run above
+    # thinkube-workload and are placed before the cluster's apps when a node is drained.
+    operator_priority_class: "thinkube-platform"
+    proxy_class: "thinkube-platform"
 
   tasks:
     - name: Skip when overlay provider is not Tailscale
@@ -114,8 +119,7 @@
     # Fetched before the install so a transient upstream failure costs a retry
     # on the download rather than on the cluster operation. This step runs
     # before Harbor exists, so the chart can only come from upstream. The
-    # version is deliberately not pinned, so the directory is emptied first and
-    # whatever tarball the pull produced is found rather than named.
+    # directory is emptied first, so the pull leaves exactly one tarball.
     - name: Empty the directory for the pre-fetched Tailscale Operator chart
       ansible.builtin.file:
         path: /tmp/tailscale-operator-chart
@@ -128,6 +132,7 @@
     - name: Pre-fetch Tailscale Operator chart tarball (retries on transient network errors)
       ansible.builtin.command: >-
         {{ helm_bin }} pull {{ operator_repo_name }}/tailscale-operator
+        --version {{ operator_chart_version }}
         --destination /tmp/tailscale-operator-chart
       register: ts_operator_chart_pull
       retries: 5
@@ -156,10 +161,26 @@
         --namespace={{ tailscale_namespace }}
         --set-string oauth.clientId={{ tailscale_oauth_client_id }}
         --set-string oauth.clientSecret={{ tailscale_oauth_client_secret }}
+        --set-string operatorConfig.priorityClassName={{ operator_priority_class }}
+        --set-string proxyConfig.defaultProxyClass={{ proxy_class }}
         --wait
         --kubeconfig {{ kubeconfig }}
       register: helm_install
       changed_when: true
+
+    - name: Apply the ProxyClass that gives every proxy the operator's priority class
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        state: present
+        definition:
+          apiVersion: tailscale.com/v1alpha1
+          kind: ProxyClass
+          metadata:
+            name: "{{ proxy_class }}"
+          spec:
+            statefulSet:
+              pod:
+                priorityClassName: "{{ operator_priority_class }}"
 
     - name: Wait for the operator deployment to become available
       ansible.builtin.command: >
